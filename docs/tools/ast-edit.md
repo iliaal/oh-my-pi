@@ -10,7 +10,7 @@
   - `crates/pi-ast/src/language/mod.rs` — language aliases and extension inference used by the native wrapper.
   - `packages/coding-agent/src/tools/path-utils.ts` — path/glob parsing and multi-path resolution
   - `packages/coding-agent/src/tools/resolve.ts` — preview/apply queueing
-  - `packages/coding-agent/src/tools/render-utils.ts` — parse-error dedupe and display caps
+  - `packages/tui/src/render/render-utils.ts` — parse-error dedupe and display caps
   - `packages/coding-agent/src/utils/file-display-mode.ts` — hashline vs line-number diff references
   - `packages/hashline/src/format.ts` — stable hashline header formatting for preview anchors
   - `packages/natives/native/index.d.ts` — JS-visible native binding contract
@@ -20,7 +20,7 @@
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `ops` | `{ pat: string; out: string }[]` | Yes | One or more rewrite rules. `pat` must be non-empty. Duplicate `pat` values fail before native execution. Empty `out` deletes the matched node. |
-| `paths` | `string[]` | Yes | One or more files, directories, globs, or path-backed internal URLs. At least one non-empty entry is required. Internal-URL globs are rejected; fetched external URLs are read-only and cannot be rewritten. |
+| `paths` | `string[]` | Yes | One or more files, directories, globs, locatable internal URLs, or internal-URL globs over a locatable base. At least one non-empty entry is required. Fetched external URLs are read-only and cannot be rewritten. |
 
 Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#inputs).
 
@@ -71,7 +71,7 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
 - Single file: preview or apply against one file.
 - Directory + optional glob: native scan walks the directory, then filters by compiled glob.
 - Multiple explicit paths/globs: wrapper unions them into one synthetic scope or runs per-target native calls when paths only meet at root.
-- Internal URL inputs: only supported when the router resolves them to a backing file path.
+- Internal URL inputs: only supported when the router locates them (or a glob's base) to a local path; sources from immutable schemes are refused. Approval is the highest write tier among the targeted schemes.
 - Preview mode: always the direct `ast_edit` tool result.
 - Apply mode: only reachable through the queued resolve callback (a `write` to `xd://resolve` or `xd://reject`) after a preview.
 - Hashline output mode vs plain line/column mode: controlled by `resolveFileDisplayMode()`.
@@ -94,13 +94,13 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
 - File cap exposed by the wrapper: `PI_MAX_AST_FILES`, default `1000`, in `packages/coding-agent/src/tools/ast-edit.ts`.
 - Native `maxFiles` and `maxReplacements` are both clamped to at least `1` when provided in `crates/pi-natives/src/ast.rs`.
 - The wrapper never sets `maxReplacements`; native behavior therefore defaults to effectively unbounded replacements for a run.
-- Parse issues are deduplicated and capped at `PARSE_ERRORS_LIMIT = 20` entries via `capParseErrors(...)` in `packages/coding-agent/src/tools/render-utils.ts`; `details.parseErrors` carries the capped list and `details.parseErrorsTotal` the pre-cap deduplicated count.
+- Parse issues are deduplicated and capped at `PARSE_ERRORS_LIMIT = 20` entries via `capParseErrors(...)` in `packages/tui/src/render/render-utils.ts`; `details.parseErrors` carries the capped list and `details.parseErrorsTotal` the pre-cap deduplicated count.
 - Directory scans use `include_hidden: true`, `use_gitignore: true`, and skip `node_modules` unless the glob text explicitly mentions `node_modules` in `crates/pi-natives/src/ast.rs`.
 - No separate glob-expansion count cap exists. Candidate count is whatever the resolved path/glob expands to after gitignore filtering, then native `maxFiles` stops mutations after the configured number of touched files.
 - Preview text truncates each rendered `before` and `after` first line to 120 characters in `packages/coding-agent/src/tools/ast-edit.ts`.
 
 ## Errors
-- TS wrapper throws `ToolError` for empty patterns, duplicate rewrite patterns, empty path entries, unsupported internal-URL globs, internal URLs without `sourcePath`, and missing paths.
+- TS wrapper throws `ToolError` for empty patterns, duplicate rewrite patterns, empty path entries, internal-URL globs over a non-locatable base, internal URLs with no local file (`Cannot rewrite <scheme>:// URL: no local file backs …`), matches in immutable internal resources (`Cannot rewrite immutable resource: …`), and missing paths.
 - Native code returns hard errors for:
   - inability to infer a supported language for a candidate (reported as a parse issue in the wrapper's best-effort mode),
   - unsupported explicit `lang` in internal/native calls,

@@ -1,3 +1,6 @@
+import { extractUriScheme } from "../internal-urls/parse";
+import { type LineRange } from "@oh-my-pi/pi-tui/tools/line-ranges";
+import { splitPathAndSel, isReadableUrlPath } from "@oh-my-pi/pi-tui/tools/read";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,11 +14,9 @@ import {
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
-import type { Rule } from "../capability/rule";
-import type { Skill } from "../extensibility/skills";
-import type { AgentRegistry } from "../registry/agent-registry";
-import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
-import { ToolAbortError, ToolError } from "./tool-errors";
+import { InternalUrlRouter, type ResolveContext } from "../internal-urls";
+import { ToolAbortError } from "./tool-errors";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
@@ -23,66 +24,7 @@ const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 export function isFilesystemSourcePath(value: string): boolean {
 	return path.posix.isAbsolute(value) || path.win32.isAbsolute(value);
 }
-// A single line-range chunk: `N`, `N-M`, `N+K`, or open-ended `N-`. `..` is
-// accepted everywhere `-` is, as a forgiving alias for Rust/Python-style ranges
-// (e.g. `2724..2727` == `2724-2727`, `2724..` == `2724-`); it is normalized to
-// `-` in parseLineRangeChunk. Keep this fragment and LINE_RANGE_CHUNK_RE in sync.
-const RANGE_CHUNK_SRC = String.raw`L?\d+(?:(?:[-+]|\.\.)L?\d+|-|\.\.)?`;
-const RANGE_LIST_SRC = `${RANGE_CHUNK_SRC}(?:,${RANGE_CHUNK_SRC})*`;
-// A tail selector: `-N` reads the last N lines. Keep in sync with TAIL_SELECTOR_RE.
-const TAIL_CHUNK_SRC = String.raw`-\d+`;
-const FILE_LINE_RANGE_RE = new RegExp(`^(?:${RANGE_LIST_SRC}|${TAIL_CHUNK_SRC}|raw|conflicts|img)$`, "i");
-const FILE_LINE_RANGE_ONLY_RE = new RegExp(`^(?:${RANGE_LIST_SRC}|${TAIL_CHUNK_SRC})$`, "i");
-const FILE_RAW_ONLY_RE = /^raw$/i;
-// Permissive selector chunk for internal URLs — accepts well-formed selectors
-// plus common malformed shapes (e.g. `:-N-M`) so the read tool peels the entire
-// selector chain off before dispatching to a protocol handler.
-const INTERNAL_URL_SELECTOR_PART_RE = new RegExp(
-	String.raw`^(?:raw|conflicts|img|${RANGE_LIST_SRC}|-\d+(?:[-+]\d+)?)$`,
-	"i",
-);
-// Schemes whose host grammar is identifier-shaped, so any trailing
-// `:<selector-chunk>` is unambiguously a read-tool selector. `mcp://` is
-// excluded because mcp resource URIs may legitimately contain colons. `ssh://`
-// is included despite an optional `:port`; `splitInternalUrlSel` skips the peel
-// for an `ssh://host:port` that has no `/path`, so the port colon is never
-// mistaken for a selector (a real ssh selector trails the `/path`, e.g.
-// `ssh://h/f:1-5`).
-const INTERNAL_SCHEMES_WITH_SELECTORS: Record<string, true> = {
-	agent: true,
-	artifact: true,
-	issue: true,
-	history: true,
-	local: true,
-	memory: true,
-	omp: true,
-	pr: true,
-	rule: true,
-	security: true,
-	skill: true,
-	ssh: true,
-	vault: true,
-};
-// Schemes whose resource URIs are server-defined and may legitimately end
-// with selector-shaped tails (e.g. `:raw`, `:conflicts`, `:1-50`, `/:raw`).
-// `McpProtocolHandler` resolves by exact URI match (`r.uri === uri`), so
-// peeling syntactically can make valid resources unreachable. Keep these
-// schemes opaque; selector support for them needs a resolver-aware path that
-// tries the exact URI before interpreting any suffix as a read selector.
-const OPAQUE_RESOURCE_SCHEMES: ReadonlySet<string> = new Set(["mcp"]);
-const INTERNAL_URL_SCHEME_RE = /^([a-z][a-z0-9+.-]*):\/\//i;
 const NARROW_NO_BREAK_SPACE = "\u202F";
-const TOP_LEVEL_INTERNAL_URL_PREFIXES = [
-	"agent://",
-	"artifact://",
-	"skill://",
-	"rule://",
-	"security://",
-	"local://",
-	"mcp://",
-	"ssh://",
-	"vault://",
-] as const;
 
 function normalizeUnicodeSpaces(str: string): string {
 	return str.replace(UNICODE_SPACES, " ");
@@ -117,6 +59,15 @@ function fileExists(filePath: string): boolean {
 	}
 }
 
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+	try {
+		await fs.promises.access(filePath, fs.constants.F_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function normalizeAtPrefix(filePath: string): string {
 	if (!filePath.startsWith("@")) return filePath;
 
@@ -131,13 +82,7 @@ function normalizeAtPrefix(filePath: string): string {
 		// Windows absolute paths (drive letters / UNC / root-relative)
 		path.win32.isAbsolute(withoutAt) ||
 		// Internal URL shorthands
-		withoutAt.startsWith("agent://") ||
-		withoutAt.startsWith("artifact://") ||
-		withoutAt.startsWith("skill://") ||
-		withoutAt.startsWith("rule://") ||
-		withoutAt.startsWith("security://") ||
-		withoutAt.startsWith("local:") ||
-		withoutAt.startsWith("mcp://")
+		InternalUrlRouter.instance().canHandle(withoutAt)
 	) {
 		return withoutAt;
 	}
@@ -228,80 +173,6 @@ export function normalizeWindowsDriveAliasPath(
 	return filePath;
 }
 
-/**
- * Inclusive line range describing one selector segment (e.g. `50-100`,
- * `301-`, or `50+10`). `endLine` is `undefined` for open-ended ranges.
- */
-export interface LineRange {
-	startLine: number;
-	endLine: number | undefined;
-}
-
-const LINE_RANGE_CHUNK_RE = /^L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?$/i;
-
-/** Parse a single `N`, `N-M`, `N-`, `N+K`, or `..`-aliased (`N..M`, `N..`) chunk. Throws via {@link ToolError} on invalid bounds. */
-export function parseLineRangeChunk(sel: string): LineRange | null {
-	const lineMatch = LINE_RANGE_CHUNK_RE.exec(sel);
-	if (!lineMatch) return null;
-	const rawStart = Number.parseInt(lineMatch[1]!, 10);
-	if (rawStart < 1) {
-		throw new ToolError("Line selector 0 is invalid; lines are 1-indexed. Use :1.");
-	}
-	// `..` is a forgiving alias for `-` (e.g. `2724..2727` == `2724-2727`).
-	const sep = lineMatch[2] === ".." ? "-" : lineMatch[2];
-	const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
-	let rawEnd: number | undefined;
-	if (sep === "+") {
-		if (rhs === undefined || rhs < 1) {
-			throw new ToolError(`Invalid range ${rawStart}+${rhs ?? 0}: count must be >= 1.`);
-		}
-		rawEnd = rawStart + rhs - 1;
-	} else if (sep === "-") {
-		// `301-` is shorthand for "from 301 onward" — equivalent to bare `301`.
-		if (rhs !== undefined) {
-			if (rhs < rawStart) {
-				throw new ToolError(`Invalid range ${rawStart}-${rhs}: end must be >= start.`);
-			}
-			rawEnd = rhs;
-		}
-	}
-	return { startLine: rawStart, endLine: rawEnd };
-}
-
-/**
- * Parse a comma-separated list of line ranges (e.g. `5-16,960-973`). Returns
- * the ranges in ascending order with overlapping/adjacent ranges merged so
- * downstream consumers can stream the file in a single forward pass per range.
- */
-export function parseLineRanges(sel: string): [LineRange, ...LineRange[]] | null {
-	const chunks = sel.split(",");
-	const parsed: LineRange[] = [];
-	for (const chunk of chunks) {
-		const range = parseLineRangeChunk(chunk);
-		if (!range) return null;
-		parsed.push(range);
-	}
-	if (parsed.length === 0) return null;
-	parsed.sort((a, b) => a.startLine - b.startLine);
-
-	const merged: LineRange[] = [parsed[0]];
-	for (let i = 1; i < parsed.length; i++) {
-		const current = parsed[i];
-		const last = merged[merged.length - 1];
-		// Open-ended (endLine undefined) means "to EOF" — any later range is absorbed.
-		if (last.endLine === undefined) continue;
-		// Merge when current starts within (or immediately after) the last range.
-		if (current.startLine <= last.endLine + 1) {
-			if (current.endLine === undefined || current.endLine > last.endLine) {
-				merged[merged.length - 1] = { startLine: last.startLine, endLine: current.endLine };
-			}
-			continue;
-		}
-		merged.push(current);
-	}
-	return merged as [LineRange, ...LineRange[]];
-}
-
 const TAIL_SELECTOR_RE = /^-(\d+)$/;
 
 /**
@@ -316,27 +187,6 @@ export function parseTailCount(sel: string): number | null {
 	return count;
 }
 
-/**
- * Extract the line-range component from a read-tool selector that may also
- * carry a verbatim/index display mode (`raw`, `conflicts`) — alone or compounded
- * with a range (`raw:50-100`, `50-100:raw`). Returns the parsed ranges when the
- * selector names any, otherwise `undefined` (pure `raw`/`conflicts`/none).
- *
- * Used by content search, which honors line ranges as a match filter but has no
- * use for verbatim/conflict display modes — so those selectors are accepted and
- * treated as an unfiltered, whole-resource search rather than rejected.
- */
-export function selectorLineRanges(sel: string | undefined): [LineRange, ...LineRange[]] | undefined {
-	if (!sel) return undefined;
-	for (const chunk of sel.split(":")) {
-		const lower = chunk.toLowerCase();
-		if (lower === "raw" || lower === "conflicts") continue;
-		const ranges = parseLineRanges(chunk);
-		if (ranges) return ranges;
-	}
-	return undefined;
-}
-
 /** Return `true` when `lineNumber` (1-indexed) falls in any of the supplied ranges. */
 export function isLineInRanges(lineNumber: number, ranges: readonly LineRange[]): boolean {
 	for (const range of ranges) {
@@ -346,33 +196,9 @@ export function isLineInRanges(lineNumber: number, ranges: readonly LineRange[])
 	return false;
 }
 
-export function splitPathAndSel(rawPath: string): { path: string; sel?: string } {
-	const colon = rawPath.lastIndexOf(":");
-	if (colon <= 0) return { path: rawPath };
-
-	const candidate = rawPath.slice(colon + 1);
-	if (!FILE_LINE_RANGE_RE.test(candidate)) return { path: rawPath };
-
-	let basePath = rawPath.slice(0, colon);
-	let sel = candidate;
-
-	// Allow a compound trailing selector: `path:1-50:raw`, `path:raw:1-50`, or
-	// `path:raw:-60`. The two chunks must be one line-range (or tail) plus one
-	// `raw`, in either order.
-	const innerColon = basePath.lastIndexOf(":");
-	if (innerColon > 0) {
-		const innerCandidate = basePath.slice(innerColon + 1);
-		const innerIsRaw = FILE_RAW_ONLY_RE.test(innerCandidate);
-		const outerIsRaw = FILE_RAW_ONLY_RE.test(candidate);
-		const innerIsRange = FILE_LINE_RANGE_ONLY_RE.test(innerCandidate);
-		const outerIsRange = FILE_LINE_RANGE_ONLY_RE.test(candidate);
-		if ((innerIsRaw && outerIsRange) || (innerIsRange && outerIsRaw)) {
-			sel = `${innerCandidate}:${candidate}`;
-			basePath = basePath.slice(0, innerColon);
-		}
-	}
-
-	return { path: basePath, sel };
+/** Windows path naming an NTFS stream: a colon after the root (`C:\`, `\\?\C:\`, UNC). */
+function needsWindowsStreamExistenceCheck(resolved: string): boolean {
+	return process.platform === "win32" && resolved.slice(path.win32.parse(resolved).root.length).includes(":");
 }
 
 /**
@@ -390,11 +216,19 @@ export function splitPathAndSel(rawPath: string): { path: string; sel?: string }
  * Without this, a semicolon-joined `path` list long enough to trip the limit
  * (bare filenames past `NAME_MAX`, or a total past `PATH_MAX`) was read as one
  * literal path and the delimited split was suppressed (issue #7597).
+ *
+ * On Windows a colon after the root names an NTFS alternate data stream, and
+ * `lstat` of a nonexistent stream such as `file.md:1-40` can intermittently
+ * succeed with the base file's metadata while `open` fails with `ENOENT`. That
+ * false positive made the literal-preferring splitters drop a valid selector and
+ * `read` open `file.md:1-40` verbatim. Such paths are confirmed with an `F_OK`
+ * access check, which rejects missing streams and accepts real ones.
  */
 export async function probeLiteralPathExists(filePath: string, cwd: string): Promise<"exists" | "missing" | "unknown"> {
 	const resolved = resolveReadPath(filePath, cwd);
 	try {
 		await fs.promises.lstat(resolved);
+		if (needsWindowsStreamExistenceCheck(resolved)) await fs.promises.access(resolved, fs.constants.F_OK);
 		return "exists";
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || hasFsCode(err, "ENAMETOOLONG")) return "missing";
@@ -430,6 +264,7 @@ export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exis
 	const resolved = resolveReadPath(filePath, cwd);
 	try {
 		fs.lstatSync(resolved);
+		if (needsWindowsStreamExistenceCheck(resolved)) fs.accessSync(resolved, fs.constants.F_OK);
 		return "exists";
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || hasFsCode(err, "ENAMETOOLONG")) return "missing";
@@ -448,147 +283,16 @@ export function splitPathAndSelPreferringLiteralSync(rawPath: string, cwd: strin
 	return probe === "exists" || (probe === "unknown" && process.platform !== "win32") ? { path: rawPath } : strict;
 }
 
-/**
- * Variant of {@link splitPathAndSel} for internal URLs (`scheme://...`).
- *
- * The filesystem-path splitter is intentionally conservative: it refuses to
- * peel a trailing `:<chunk>` unless that chunk matches the strict selector
- * grammar. That rule is right for filesystem paths (a file named `a:1-50` is
- * legal) but wrong for internal URLs, where any trailing `:<chunk>` after the
- * scheme is unambiguously a read-tool selector — even if malformed (e.g.
- * `artifact://3:raw:-100-5`).
- *
- * This function iteratively peels selector-shaped chunks (well-formed plus
- * common malformed shapes like `:-N-M`) so the rest of the read tool can pass a
- * clean URL to the protocol handler and surface selector errors via parseSel
- * instead of as misleading "host invalid" errors from the handler. Schemes
- * whose resource URIs may legitimately contain colons (`mcp://`) are skipped.
- *
- * Falls back to the input unchanged when nothing matches.
- */
-
-export function splitInternalUrlSel(rawPath: string): { path: string; sel?: string } {
-	const schemeMatch = rawPath.match(INTERNAL_URL_SCHEME_RE);
-	if (!schemeMatch) return { path: rawPath };
-	const scheme = schemeMatch[1].toLowerCase();
-	// Opaque schemes (mcp://, etc.) carry server-defined resource URIs that may
-	// legitimately end in selector-shaped tails. Forward verbatim — see
-	// OPAQUE_RESOURCE_SCHEMES.
-	if (OPAQUE_RESOURCE_SCHEMES.has(scheme)) return { path: rawPath };
-	if (!INTERNAL_SCHEMES_WITH_SELECTORS[scheme]) return { path: rawPath };
-
-	const schemeEnd = schemeMatch[0].length;
-	// ssh:// authority carries an optional `:port`; with no `/path` after the
-	// authority, a trailing `:NNNN` is the port, not a read selector
-	// (e.g. ssh://host:2222). Other schemes' authority-trailing selectors
-	// (artifact://5:1-50) still peel, so this guard is ssh-specific.
-	if (scheme === "ssh" && rawPath.indexOf("/", schemeEnd) === -1) {
-		return { path: rawPath };
-	}
-	let path = rawPath;
-	const chunks: string[] = [];
-	while (true) {
-		const colon = path.lastIndexOf(":");
-		// Stop before crossing into the scheme separator `://`.
-		if (colon < schemeEnd) break;
-		const tail = path.slice(colon + 1);
-		if (!INTERNAL_URL_SELECTOR_PART_RE.test(tail)) break;
-		chunks.unshift(tail);
-		path = path.slice(0, colon);
-	}
-	if (chunks.length === 0) return { path: rawPath };
-	return { path, sel: chunks.join(":") };
-}
-
-/**
- * Peel a read-tool selector off an internal-URL write target so `write` resolves
- * the same file `read` does (e.g. `ssh://h/f:raw` -> `ssh://h/f`). Only the
- * whole-file display modes `raw`/`conflicts` are accepted (they do not change
- * which bytes are written); any other selector-shaped tail `splitInternalUrlSel`
- * peels — a line range, a compound like `raw:1-20`, or a malformed `:-N` — throws,
- * because `write` addresses a whole file, not a partial range, and silently
- * stripping it would write to a path the caller never named. Non-URL paths and
- * URLs without a selector pass through unchanged.
- */
-export function peelWriteUrlSelector(rawPath: string): string {
-	const { path, sel } = splitInternalUrlSel(rawPath);
-	if (sel === undefined) return rawPath;
-	// Case-insensitive to match read's selector grammar (parseSel + the /i regexes above).
-	if (/^(?:raw|conflicts)$/i.test(sel)) return path;
-	throw new ToolError(
-		`write does not accept the trailing selector ":${sel}" — it writes a whole file. ` +
-			`Remove ":${sel}", or if the filename truly ends with it, percent-encode the ":" as %3A.`,
+function assertNotInternalUrl(expanded: string, original: string): void {
+	if (!InternalUrlRouter.instance().canHandle(expanded)) return;
+	throw new Error(
+		`Path "${original}" uses internal scheme "${extractUriScheme(expanded)}://" and must be resolved through the proper protocol handler, not as a filesystem path.`,
 	);
 }
 
-function assertNotInternalUrl(expanded: string, original: string): void {
-	for (const prefix of TOP_LEVEL_INTERNAL_URL_PREFIXES) {
-		if (expanded.startsWith(prefix)) {
-			throw new Error(
-				`Path "${original}" uses internal scheme "${prefix}" and must be resolved through the proper protocol handler, not as a filesystem path.`,
-			);
-		}
-	}
-}
-
-export function normalizeLocalScheme(filePath: string): string {
-	return filePath.replace(/^(local:)\/(?!\/)/, "$1//");
-}
-
-export function isInternalUrlPath(filePath: string): boolean {
-	const normalized = normalizeLocalScheme(filePath);
-	const expandedAndNormalized = normalizeLocalScheme(expandPath(normalized));
-	for (const prefix of TOP_LEVEL_INTERNAL_URL_PREFIXES) {
-		if (expandedAndNormalized.startsWith(prefix)) return true;
-	}
-	return false;
-}
-
-/**
- * Approval tier for a path that will be written through the file/internal-URL
- * routing layer. Internal resources are read-tier only when their handler is
- * read-only; writable handlers such as vault:// must retain write approval.
- */
-export function resolveFileWriteApprovalTier(filePath: string): "read" | "write" {
-	const normalized = normalizeLocalScheme(expandPath(normalizeLocalScheme(filePath)));
-	if (!TOP_LEVEL_INTERNAL_URL_PREFIXES.some(prefix => normalized.startsWith(prefix))) return "write";
-	const scheme = INTERNAL_URL_SCHEME_RE.exec(normalized)?.[1]?.toLowerCase();
-	const handler = scheme ? InternalUrlRouter.instance().getHandler(scheme) : undefined;
-	return handler?.write ? "write" : "read";
-}
-
-/**
- * True when a tool path argument references the `ssh://` scheme anywhere.
- *
- * Substring (not anchored) on purpose: it feeds the read/search/write approval
- * tier, which runs synchronously on the raw args. `search` only flattens a
- * delimited `paths: "a,ssh://h/x"` into separate entries *after* approval, so an
- * anchored check would let an embedded `ssh://` slip through at the read tier.
- * Matching the literal `ssh://` substring also tracks exactly what routes to the
- * SSH handler; over-matching only over-prompts (fail-closed).
- */
-export function pathTargetsSsh(path: string): boolean {
-	return /ssh:\/\//i.test(path);
-}
-
-/**
- * True when a path is specifically an `ssh://` URL (anchored scheme match).
- * Unlike {@link pathTargetsSsh} (substring, for the pre-expansion approval
- * scan), this is the exact per-entry check used to reject `ssh://` *before* a
- * side-effecting `InternalUrlRouter.resolve` in tools that need a local file.
- */
-export function isSshUrl(path: string): boolean {
-	return /^ssh:\/\//i.test(path.trim());
-}
-
-/**
- * True when the read tool's URL parser (`parseReadUrlTarget` in fetch.ts) would
- * recognize this path as a readable external URL: a strict `http(s)://`, a
- * collapsed `http(s):/host` (Node path normalization folds `//` → `/`), or a
- * scheme-less `www.` spelling. Keep in sync with `parseReadUrlTarget`.
- */
-export function isReadableUrlPath(value: string): boolean {
-	return /^https?:\/\/?/i.test(value) || /^www\./i.test(value);
+/** Whether `filePath` (after `@`/single-slash alias normalization) is a URL of a registered internal scheme. */
+function isInternalUrlPath(filePath: string): boolean {
+	return InternalUrlRouter.instance().canHandle(expandPath(filePath));
 }
 
 /**
@@ -600,11 +304,9 @@ export function isReadableUrlPath(value: string): boolean {
  * filesystem root is almost never what they intended.
  */
 export function resolveToCwd(filePath: string, cwd: string): string {
-	const normalized = normalizeLocalScheme(filePath);
-	const expanded = normalizeWindowsDriveAliasPath(expandPath(normalized));
-	const expandedAndNormalized = normalizeLocalScheme(expanded);
+	const expanded = normalizeWindowsDriveAliasPath(expandPath(filePath));
 
-	assertNotInternalUrl(expandedAndNormalized, normalized);
+	assertNotInternalUrl(expanded, filePath);
 
 	if (/^\/+$/.test(expanded)) {
 		return cwd;
@@ -788,7 +490,7 @@ export function formatPathRelativeToCwd(
 	options: { trailingSlash?: boolean } = {},
 ): string {
 	const resolvedCwd = path.resolve(cwd);
-	const normalized = normalizeLocalScheme(filePath);
+	const normalized = InternalUrlRouter.instance().normalize(filePath);
 	if (isInternalUrlPath(normalized)) {
 		return normalized;
 	}
@@ -821,39 +523,6 @@ function normalizePathSeparators(input: string): string {
 
 export function normalizePathLikeInput(input: string): string {
 	return stripOuterDoubleQuotes(input.trim());
-}
-
-/**
- * Parse a JSON-encoded array of path strings (e.g. `'["a.ts","b.ts"]'`).
- * Returns `null` when the input is not a bracketed JSON string array, so the
- * caller can fall back to treating the input as a single literal path.
- */
-function parseStringEncodedPathArray(input: string): string[] | null {
-	const trimmed = input.trim();
-	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
-
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(trimmed);
-	} catch {
-		return null;
-	}
-
-	if (!Array.isArray(parsed) || parsed.some(entry => typeof entry !== "string")) {
-		return null;
-	}
-	return parsed;
-}
-
-/**
- * Normalize a path argument that may arrive as a single string, a JSON-encoded
- * string array (`'["a.ts"]'`), or an actual array into a flat `string[]`.
- * Delimited single strings (`"a.ts b.ts"`) are left for
- * {@link expandDelimitedPathEntries} to split.
- */
-export function toPathList(input: string | string[] | undefined): string[] {
-	if (typeof input === "string") return parseStringEncodedPathArray(input) ?? [input];
-	return input ?? [];
 }
 
 const GLOB_PATH_CHARS = ["*", "?", "[", "{"] as const;
@@ -1390,6 +1059,57 @@ export async function partitionExistingPaths(
 	return { valid, missing };
 }
 
+/**
+ * Async variant of {@link resolveReadPath} for async tool paths: identical
+ * variant order and winner semantics, but non-blocking probes. The sync
+ * variant stays for genuinely synchronous contexts (renderers, ACP mapper).
+ *
+ * The macOS-only filename variants (NFD storage, curly quotes, AM/PM narrow
+ * spaces) run on every platform, exactly like the sync resolver: a file
+ * copied from macOS keeps its NFD/curly bytes wherever it lands, so the
+ * normalization must not be darwin-gated. The wins here are non-blocking
+ * probes, not fewer probes.
+ */
+export async function resolveReadPathAsync(filePath: string, cwd: string): Promise<string> {
+	const resolved = resolveToCwd(filePath, cwd);
+	const shellEscapedVariant = tryShellEscapedPath(resolved);
+	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
+
+	for (const baseCandidate of baseCandidates) {
+		if (await fileExistsAsync(baseCandidate)) {
+			return baseCandidate;
+		}
+	}
+
+	for (const baseCandidate of baseCandidates) {
+		// Try macOS AM/PM variant (narrow no-break space before AM/PM)
+		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
+		if (amPmVariant !== baseCandidate && (await fileExistsAsync(amPmVariant))) {
+			return amPmVariant;
+		}
+
+		// Try NFD variant (macOS stores filenames in NFD form)
+		const nfdVariant = tryNFDVariant(baseCandidate);
+		if (nfdVariant !== baseCandidate && (await fileExistsAsync(nfdVariant))) {
+			return nfdVariant;
+		}
+
+		// Try curly quote variant (macOS uses U+2019 in screenshot names)
+		const curlyVariant = tryCurlyQuoteVariant(baseCandidate);
+		if (curlyVariant !== baseCandidate && (await fileExistsAsync(curlyVariant))) {
+			return curlyVariant;
+		}
+
+		// Try combined NFD + curly quote (for French macOS screenshots like "Capture d'écran")
+		const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
+		if (nfdCurlyVariant !== baseCandidate && (await fileExistsAsync(nfdCurlyVariant))) {
+			return nfdCurlyVariant;
+		}
+	}
+
+	return resolved;
+}
+
 export function resolveReadPath(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
@@ -1508,10 +1228,14 @@ export interface ResolvedExternalSearchUrl {
 export interface ToolScopeOptions {
 	rawPaths: string[];
 	cwd: string;
-	/** Verb used in the "Cannot {action} internal URL without a backing file: …" message. */
+	/** Verb used in the "Cannot {action} …" errors for internal URLs without local files and external URLs. */
 	internalUrlAction: string;
-	/** Collect absolute paths flagged immutable by their internal-URL handler. */
+	/** Caller context for locating internal URLs; build it with `sessionResolveContext`. */
+	context: ResolveContext;
+	/** Collect absolute paths located from internal URLs whose scheme is immutable, plus immutable external materializations. */
 	trackImmutableSources?: boolean;
+	/** Refuse internal URLs whose located file tools may not write ({@link InternalUrlRouter.fileWritable}); rewrite tools. */
+	fileWritableOnly?: boolean;
 	/** Honor `exactFilePaths` from {@link resolveExplicitSearchPaths} (search-only). */
 	surfaceExactFilePaths?: boolean;
 	/** Fan plain-file entries out into per-target scans instead of folding them
@@ -1520,21 +1244,6 @@ export interface ToolScopeOptions {
 	fanOutFileTargets?: boolean;
 	/** Extra hint appended to "Path not found" when stat fails and the user supplied multiple paths. */
 	multipathStatHint?: string;
-	/** Calling session's settings — forwarded to the internal-URL router so caller-aware handlers (issue://, pr://) honor it. */
-	settings?: unknown;
-	/** Caller's abort signal — forwarded to the internal-URL router. */
-	signal?: AbortSignal;
-	/** Calling session's `local://` root mapping — pins resolutions to the calling session. */
-	localProtocolOptions?: LocalProtocolOptions;
-	/** Calling session's loaded skills — lets skill:// resolve without process-global state. */
-	skills?: readonly Skill[];
-	/** Calling session's agent-scoped applicable rules — lets rule:// resolve without process-global state. */
-	rules?: readonly Rule[];
-	/** Calling session's session file — lets history:///agent:// resolve against the caller's root. */
-	sessionFile?: string;
-	/** Calling session's stable session-manager id — binds memory:// to the caller that has no session file. */
-	sessionId?: string;
-	agentRegistry?: AgentRegistry;
 	/** Materialize readable external URLs to local text files before scope derivation. */
 	resolveExternalUrl?: (rawPath: string) => Promise<ResolvedExternalSearchUrl | undefined>;
 }
@@ -1553,7 +1262,7 @@ export interface ToolScopeResolution {
 /**
  * Shared path-input pipeline for `search`, `ast_grep`, and `ast_edit`:
  *  1. normalize + reject empty paths,
- *  2. resolve internal URLs through {@link InternalUrlRouter} to backing files,
+ *  2. locate internal URLs (and URL globs) through {@link InternalUrlRouter} to local files,
  *  3. partition existing vs missing when multiple paths are supplied,
  *  4. derive a single search base path / glob, or a multi-target list,
  *  5. stat the resolved base path so callers can branch on directory vs file scope.
@@ -1606,40 +1315,33 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 				`Cannot ${internalUrlAction} external URL: ${rawPath}. Use \`read\` to fetch web content, then search the returned text.`,
 			);
 		}
-		if (!internalRouter.canHandle(rawPath)) {
+		const internalUrl = internalRouter.normalize(rawPath);
+		if (!internalRouter.canHandle(internalUrl)) {
 			resolvedPathInputs.push(rawPath);
 			continue;
 		}
-		if (isSshUrl(rawPath)) {
-			throw new ToolError(
-				`Cannot ${internalUrlAction} a remote ssh:// path (no local file): ${rawPath}. Use \`read ${rawPath}\` to view it, or use \`grep\` on a specific remote file.`,
-			);
+		// Locating never materializes content or contacts a remote host: schemes
+		// without a local backing fail with the router's uniform error.
+		const scheme = extractUriScheme(internalUrl);
+		if (opts.fileWritableOnly && !internalRouter.fileWritable(internalUrl)) {
+			throw new ToolError(`Cannot ${internalUrlAction} ${rawPath}: ${scheme}:// URLs are not editable files`);
 		}
-		if (hasGlobPathChars(rawPath)) {
-			throw new ToolError(`Glob patterns are not supported for internal URLs: ${rawPath}`);
+		const immutable =
+			opts.trackImmutableSources === true && scheme !== undefined && internalRouter.spec(scheme)?.immutable === true;
+		if (internalRouter.isGlob(internalUrl)) {
+			const pattern = await internalRouter.locateGlob(internalUrl, opts.context);
+			if (pattern === null) {
+				throw new ToolError(`Glob patterns are not supported for internal URLs: ${rawPath}`);
+			}
+			if (immutable) immutableSourcePaths.add(path.resolve(parseSearchPath(pattern).basePath));
+			resolvedPathInputs.push(pattern);
+			continue;
 		}
-		const resource = await internalRouter.resolve(rawPath, {
-			cwd,
-			settings: opts.settings,
-			signal: opts.signal,
-			sessionFile: opts.sessionFile,
-			sessionId: opts.sessionId,
-			agentRegistry: opts.agentRegistry,
-			localProtocolOptions: opts.localProtocolOptions,
-			skills: opts.skills,
-			rules: opts.rules,
-			// Tool-scope resolution only needs `sourcePath`; skip content
-			// materialization so large artifacts (or any handler that separates
-			// path from content) stay searchable without OOM risk.
-			pathOnly: true,
+		const located = await internalRouter.requireLocal(internalUrl, internalUrlAction, opts.context, {
+			directory: true,
 		});
-		if (!resource.sourcePath) {
-			throw new ToolError(`Cannot ${internalUrlAction} internal URL without a backing file: ${rawPath}`);
-		}
-		if (opts.trackImmutableSources && resource.immutable) {
-			immutableSourcePaths.add(path.resolve(resource.sourcePath));
-		}
-		resolvedPathInputs.push(resource.sourcePath);
+		if (immutable) immutableSourcePaths.add(path.resolve(located));
+		resolvedPathInputs.push(located);
 	}
 
 	let missingPaths: string[] = [];
