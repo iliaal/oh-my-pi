@@ -32,7 +32,7 @@ main() {
 		return 1
 	fi
 
-	local old_base old_head head old_target release_root release link
+	local old_base old_head head old_target release_root release link native_fingerprint native_stamp native_file recorded_fingerprint
 	old_base=$(rtk proxy git merge-base HEAD origin/main)
 	old_head=$(rtk proxy git rev-parse HEAD)
 	rtk proxy git fetch --no-tags origin main
@@ -42,7 +42,18 @@ main() {
 	printf '\nReview the range-diff for dropped or changed behavior. Git automatically drops exact upstream patches; semantic replacements need review.\n'
 
 	rtk proxy bun install --frozen-lockfile
-	rtk proxy bun run build:native
+	native_fingerprint=$(rtk proxy git ls-tree -r HEAD -- .cargo Cargo.lock Cargo.toml bun.lock crates packages/natives rust-toolchain.toml scripts/bazel-natives.ts | sha256sum)
+	native_fingerprint=${native_fingerprint%% *}
+	native_stamp=$(rtk proxy git rev-parse --git-path personal-omp-native-stamp)
+	native_file="${REPO_DIR}/packages/natives/native/pi_natives.linux-x64-modern.node"
+	recorded_fingerprint=""
+	if [[ -f "${native_stamp}" ]]; then
+		IFS= read -r recorded_fingerprint <"${native_stamp}"
+	fi
+	if [[ ! -f "${native_file}" || "${recorded_fingerprint}" != "${native_fingerprint}" ]]; then
+		rtk proxy bun run build:native
+		printf '%s\n' "${native_fingerprint}" >"${native_stamp}"
+	fi
 	rtk proxy bun run check
 	rtk proxy bun test \
 		packages/tui/test/transcript-container.test.ts \
@@ -72,6 +83,7 @@ main() {
 	env HOME="${smoke_home}" XDG_DATA_HOME="${smoke_home}/.local/share" "${stage}/omp" --help >/dev/null
 	env HOME="${smoke_home}" XDG_DATA_HOME="${smoke_home}/.local/share" "${stage}/omp" stats --summary >/dev/null
 	env HOME="${smoke_home}" XDG_DATA_HOME="${smoke_home}/.local/share" "${stage}/omp" --smoke-test
+	rtk proxy bun scripts/install-tests/yield-report.ts "${stage}/omp"
 
 	release="${release_root}/all-in-$(date -u +%Y%m%dT%H%M%SZ)-${head:0:10}"
 	mv -T -- "${stage}" "${release}"
