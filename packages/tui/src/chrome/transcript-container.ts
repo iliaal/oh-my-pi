@@ -205,6 +205,8 @@ export class TranscriptContainer extends Container {
 	/** Block list handed to the native frame provider, reused while the children are unchanged. */
 	#nativeBlocks: readonly Component[] = [];
 	#nativeNode: NativeNode | undefined;
+	/** Blocks whose release hook already threw and was logged. */
+	#releaseFailures = new WeakSet<Component>();
 	constructor() {
 		super();
 		this.#trackedChildren = this.#trackChildren(this.children);
@@ -835,6 +837,7 @@ export class TranscriptContainer extends Container {
 			if (rows.length > 0) rows.push("");
 			this.#childStartRows.set(entry.component, rows.length);
 			rows.push(...block);
+			if (entry.state === "committed") this.#releaseRenderCaches(entry);
 		}
 		return rows;
 	}
@@ -1075,14 +1078,25 @@ export class TranscriptContainer extends Container {
 	}
 
 	/**
-	 * A committed block renders again only when a replay re-emits the ledger,
-	 * which renders it whole and releases it again. Between replays its memoized
-	 * rows and parse state are dead weight that grows with session length, so
-	 * drop them through the same `invalidate()` a theme change or display reset
-	 * already applies; the component keeps the state it renders from.
+	 * A committed block renders again only when a replay or a full semantic
+	 * render needs its rows, and each of those releases it again. Between them
+	 * its memoized rows and parse state are dead weight that grows with session
+	 * length. A throwing hook is component code failing, not a ledger event: it
+	 * is logged once and never aborts a retirement or a replay.
 	 */
 	#releaseRenderCaches(entry: TranscriptEntry): void {
-		entry.component.invalidate?.();
+		const release = entry.component.releaseRenderCaches;
+		if (release === undefined) return;
+		try {
+			release.call(entry.component);
+		} catch (err) {
+			if (this.#releaseFailures.has(entry.component)) return;
+			this.#releaseFailures.add(entry.component);
+			logger.warn("Transcript block failed to release render caches", {
+				component: entry.component.constructor.name,
+				error: String(err),
+			});
+		}
 	}
 
 	#startReplay(): void {

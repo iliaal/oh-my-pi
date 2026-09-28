@@ -175,6 +175,13 @@ export class Box implements Component {
 		return described;
 	}
 
+	releaseRenderCaches(): void {
+		this.#invalidateCache();
+		for (const child of this.children) {
+			child.releaseRenderCaches?.();
+		}
+	}
+
 	render(width: number): readonly string[] {
 		const children = this.children;
 		const count = children.length;
