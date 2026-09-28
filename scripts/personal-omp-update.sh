@@ -57,6 +57,7 @@ main() {
 	rtk proxy bun run check
 	rtk proxy bun test \
 		packages/tui/test/transcript-container.test.ts \
+		packages/tui/test/transcript-committed-release.test.ts \
 		packages/coding-agent/test/rpc-subagents.test.ts \
 		packages/coding-agent/test/agent-session-message-update-queue.test.ts \
 		packages/coding-agent/test/subagent-hud-render.test.ts \
