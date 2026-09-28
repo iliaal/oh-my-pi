@@ -61,7 +61,8 @@ main() {
 		packages/coding-agent/test/agent-session-message-update-queue.test.ts \
 		packages/coding-agent/test/subagent-hud-render.test.ts \
 		packages/coding-agent/test/sdk-yield-report.test.ts \
-		packages/coding-agent/test/tools/yield-extraction.test.ts
+		packages/coding-agent/test/tools/yield-extraction.test.ts \
+		packages/coding-agent/test/task/parked-subagent-session-release.test.ts
 	rtk proxy bun --cwd=packages/coding-agent run build
 
 	head=$(rtk proxy git rev-parse HEAD)
