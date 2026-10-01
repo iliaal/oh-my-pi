@@ -7,6 +7,7 @@ readonly SCRIPT_DIR
 REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 readonly REPO_DIR
 readonly BRANCH="personal/omp-all-in"
+readonly UPSTREAM_REF="${OMP_UPSTREAM_REF:-origin/main}"
 
 stage=""
 smoke_home=""
@@ -32,13 +33,14 @@ main() {
 		return 1
 	fi
 
-	local old_base old_head head old_target release_root release link native_fingerprint native_stamp native_file recorded_fingerprint
-	old_base=$(rtk proxy git merge-base HEAD origin/main)
+	local old_base old_head upstream_head head old_target release_root release link native_fingerprint native_stamp native_file recorded_fingerprint
+	old_base=$(rtk proxy git merge-base HEAD "${UPSTREAM_REF}")
 	old_head=$(rtk proxy git rev-parse HEAD)
 	rtk proxy git fetch --no-tags origin main
-	rtk proxy git rebase --empty=drop origin/main
+	upstream_head=$(rtk proxy git rev-parse --verify --end-of-options "${UPSTREAM_REF}^{commit}")
+	rtk proxy git rebase --empty=drop "${upstream_head}"
 	printf '\nPatch changes after upstream sync:\n'
-	rtk proxy git range-diff "${old_base}..${old_head}" "origin/main..HEAD"
+	rtk proxy git range-diff "${old_base}..${old_head}" "${upstream_head}..HEAD"
 	printf '\nReview the range-diff for dropped or changed behavior. Git automatically drops exact upstream patches; semantic replacements need review.\n'
 
 	rtk proxy bun install --frozen-lockfile
