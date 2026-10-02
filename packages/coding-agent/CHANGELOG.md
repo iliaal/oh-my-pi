@@ -9,6 +9,9 @@
 ### Changed
 
 - Reduced temporary memory usage and copying when forking a session.
+### Fixed
+
+- Fixed disposed SDK sessions retaining spilled tool output in memory and accepting new artifact writes.
 
 ## [18.4.10] - 2026-10-02
 
