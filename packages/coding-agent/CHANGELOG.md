@@ -12,6 +12,7 @@
 ### Fixed
 
 - Fixed disposed SDK sessions retaining spilled tool output in memory and accepting new artifact writes.
+- Reduced memory use and loading time when session history references the same image more than once.
 
 ## [18.4.10] - 2026-10-02
 
