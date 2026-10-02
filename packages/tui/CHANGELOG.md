@@ -5,14 +5,31 @@
 ### Changed
 
 - Reduced memory held by retired transcript history in long sessions ([#13632](https://github.com/can1357/oh-my-pi/pull/13632) by [@iliaal](https://github.com/iliaal)).
+- Reduced repaint CPU use as transcripts grow ([#13243](https://github.com/can1357/oh-my-pi/pull/13243) by [@iliaal](https://github.com/iliaal)).
 
-### Added
-
-- Added display of subagent completion percent in agent tree, task, and wait views
 ### Fixed
 
 - Reduced rendering work while long Markdown lists stream, preserving nested items, numbering, and reference links ([#13701](https://github.com/can1357/oh-my-pi/pull/13701) by [@iliaal](https://github.com/iliaal)).
-- Fixed multiline paste on Windows inserting `[13;28;13;1;0;1_`-style codes instead of line breaks ([#14065](https://github.com/can1357/oh-my-pi/issues/14065))
+
+## [18.4.12] - 2026-10-02
+
+### Changed
+
+- Changed Ctrl+Z in Tern's native composer to undo the last edit (TSP `undo` event) instead of suspending
+
+## [18.4.11] - 2026-10-02
+
+### Added
+
+- Added subagent completion percentages to the agent tree, task, and wait views.
+
+### Changed
+
+- Updated notebook evaluation cells in native hosts to use directional gutter indicators for inputs and outputs, with a progress indicator while a cell is running.
+
+### Fixed
+
+- Fixed multiline paste on Windows so pasted line breaks are inserted correctly instead of terminal escape sequences.
 
 ## [18.4.10] - 2026-10-02
 
@@ -262,8 +279,6 @@
 ### Changed
 
 - Updated the settings selector so clearing an input field fully unsets the corresponding setting.
-- Reduced repaint CPU use as transcripts grow ([#13243](https://github.com/can1357/oh-my-pi/pull/13243) by [@iliaal](https://github.com/iliaal)).
-- Updated settings selector to perform full unsets when input fields are cleared
 
 ### Fixed
 
