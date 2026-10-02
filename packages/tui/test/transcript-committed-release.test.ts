@@ -1,10 +1,22 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { Lexer, type Token } from "@oh-my-pi/pi-utils/marked";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { ToolExecutionComponent, type ToolExecutionUi } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { FramedMessageComponent } from "@oh-my-pi/pi-tui/chrome/message-frame";
+import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
+import { Box } from "@oh-my-pi/pi-tui/components/box";
+import { Disclosure } from "@oh-my-pi/pi-tui/components/disclosure";
+import { Row } from "@oh-my-pi/pi-tui/components/layout/row";
+import { Stack } from "@oh-my-pi/pi-tui/components/layout/stack";
+import { clearRenderCache, Markdown } from "@oh-my-pi/pi-tui/components/markdown";
+import { Section } from "@oh-my-pi/pi-tui/components/section";
 import { TranscriptContainer, trimBlankEdges } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { getThemeByName, initTheme } from "@oh-my-pi/pi-tui/theme";
+import { getMarkdownTheme, getThemeByName, initTheme, type Theme } from "@oh-my-pi/pi-tui/theme";
+import * as renderUtils from "@oh-my-pi/pi-tui/render/render-utils";
+import { OutputPane } from "@oh-my-pi/pi-tui/render/output-pane";
+import { editToolRenderer } from "@oh-my-pi/pi-tui/tools/edit";
+import { renderMCPResult, setMcpRenderMarkdownResults } from "@oh-my-pi/pi-tui/tools/mcp";
 import { writeToolRenderer } from "@oh-my-pi/pi-tui/tools/write";
 import { type Component, Container, Text } from "@oh-my-pi/pi-tui";
 
@@ -201,6 +213,8 @@ describe("committed transcript blocks release render caches", () => {
 	afterEach(() => {
 		for (const tool of liveTools) tool.stopAnimation();
 		liveTools.length = 0;
+		vi.restoreAllMocks();
+		setMcpRenderMarkdownResults(false);
 	});
 
 	it("releases a block once when it commits and after every replay render, never while it is live", () => {
@@ -238,8 +252,8 @@ describe("committed transcript blocks release render caches", () => {
 		const frameCalls = { count: 0 };
 		const framed = () =>
 			new FramedMessageComponent({
+				role: "omp.note",
 				message: { customType: "note", content: "" },
-				role: "omp.custom",
 				customRenderer: () => {
 					frameCalls.count++;
 					return new Text("custom note body rendered by an extension, long enough to wrap when narrowed", 1, 0);
@@ -316,6 +330,235 @@ describe("committed transcript blocks release render caches", () => {
 	it("replays a streamed write tool card byte-identically after release", () => {
 		expectReplayContract(streamedWrite(), streamedWrite());
 	});
+
+	it("releases MCP Markdown rows hidden behind capped output and replays the result", async () => {
+		setMcpRenderMarkdownResults(true);
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("expected the dark theme");
+		const rendered: WeakRef<readonly string[]>[] = [];
+		const render = Markdown.prototype.render;
+		const renderSpy = spyOn(Markdown.prototype, "render").mockImplementation(function (
+			this: Markdown,
+			width: number,
+		) {
+			const rows = render.call(this, width);
+			rendered.push(new WeakRef(rows));
+			return rows;
+		});
+		const output = Array.from(
+			{ length: 40 },
+			(_, index) => `Paragraph ${index}: **MCP content** wraps across rows.`,
+		).join("\n\n");
+		const result = { content: [{ type: "text", text: output }] };
+		const options = { expanded: false, isPartial: false };
+		const component = renderMCPResult(result, options, theme);
+		const transcript = new TranscriptContainer();
+		transcript.addChild(component);
+		const retired = commitAll(transcript, 80);
+		renderSpy.mockClear();
+		clearRenderCache();
+		expect(await becomesCollectible(rendered.at(-1)!)).toBe(true);
+		expect(replay(transcript, 80)).toEqual(retired);
+		options.expanded = true;
+		const expanded = replay(transcript, 35);
+		const fresh = renderMCPResult(result, options, theme);
+		expect(expanded).toEqual([...trimBlankEdges(fresh.render(35)), ""]);
+	});
+
+	it("rebuilds identical plain MCP rows after retirement while generic Text keeps its source", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("expected the dark theme");
+		const result = {
+			content: [{ type: "text", text: JSON.stringify({ result: "a value wrapping at narrower widths", count: 3 }) }],
+		};
+		const options = { expanded: true, isPartial: false };
+		const component = renderMCPResult(result, options, theme);
+		const transcript = new TranscriptContainer();
+		transcript.addChild(component);
+		const retired = commitAll(transcript, 80);
+		expect(replay(transcript, 80)).toEqual(retired);
+		expect(replay(transcript, 25)).toEqual([
+			...trimBlankEdges(renderMCPResult(result, options, theme).render(25)),
+			"",
+		]);
+
+		const text = new Text("semantic source that must remain available after releasing its rows", 0, 0);
+		const rows = text.render(25);
+		text.releaseRenderCaches();
+		expect(text.render(25)).toEqual(rows);
+	});
+
+	it("reclaims OutputPane formatting on retirement without losing stream, expansion, or native state", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("expected the dark theme");
+		const formattedTexts: WeakRef<Text>[] = [];
+		const renderedTexts = new WeakSet<Text>();
+		const render = Text.prototype.render;
+		const renderSpy = spyOn(Text.prototype, "render").mockImplementation(function (this: Text, width: number) {
+			if (!renderedTexts.has(this)) {
+				renderedTexts.add(this);
+				formattedTexts.push(new WeakRef(this));
+			}
+			return render.call(this, width);
+		});
+		const options = {
+			expanded: false,
+			collapsedMaxLines: 2,
+			styleLine: (line: string) => theme.fg("toolOutput", line),
+		};
+		const pane = new OutputPane(theme, options);
+		pane.append("first line\r\nsecond line\nprogress\r");
+		const transcript = new TranscriptContainer();
+		transcript.addChild(pane);
+		pane.render(80);
+		const formattedChars = () => formattedTexts.reduce((sum, ref) => sum + (ref.deref()?.getText().length ?? 0), 0);
+		expect(formattedChars()).toBeGreaterThan(0);
+		const cx = { cols: 80, reduceMotion: false, dark: true, supports: () => true, feature: () => false };
+		const native = pane.describe(cx);
+		const retired = commitAll(transcript, 80);
+		renderSpy.mockClear();
+		expect(formattedChars()).toBe(0);
+		expect(pane.getText()).toBe("first line\nsecond line\nprogress");
+		expect(pane.describe(cx)).toBe(native);
+		expect(replay(transcript, 80)).toEqual(retired);
+
+		pane.append("\nlast output row that wraps in the expanded narrow viewport");
+		pane.setExpanded(true);
+		const fresh = new OutputPane(
+			theme,
+			{ ...options, expanded: true },
+			"first line\nsecond line\nprogress\nlast output row that wraps in the expanded narrow viewport",
+		);
+		expect(pane.render(30)).toEqual(fresh.render(30));
+		pane.append("\r");
+		pane.releaseRenderCaches();
+		pane.finish();
+		fresh.setText("first line\nsecond line\nprogress\n");
+		expect(pane.render(30)).toEqual(fresh.render(30));
+	});
+
+	it("collects parsed source from a retired assistant finalized in transient mode", async () => {
+		const parsed: WeakRef<Token>[] = [];
+		const blockTokens = Lexer.prototype.blockTokens;
+		const lexSpy = spyOn(Lexer.prototype, "blockTokens").mockImplementation(function (this: Lexer, source, tokens) {
+			const result = blockTokens.call(this, source, tokens);
+			for (const token of result) {
+				if (token.raw.startsWith("## Frozen reasoning")) parsed.push(new WeakRef(token));
+			}
+			return result;
+		});
+		const component = new AssistantMessageComponent();
+		const message = assistantMessage("A tool call has closed this segment.");
+		message.content = [
+			{
+				type: "text",
+				text: "## Frozen reasoning\n\nA stable paragraph stays parsed during streaming.\n\nA tail paragraph.",
+			},
+		];
+		message.stopReason = "toolUse";
+		component.updateContent(message, { transient: true });
+		component.render(80);
+		component.markTranscriptBlockFinalized();
+		const transcript = new TranscriptContainer();
+		transcript.addChild(component);
+		const retired = commitAll(transcript, 80);
+		lexSpy.mockClear();
+		if (parsed.length === 0) throw new Error("expected parsed reasoning tokens");
+		for (const token of parsed) expect(await becomesCollectible(token)).toBe(true);
+		expect(replay(transcript, 80)).toEqual(retired);
+	});
+
+	it("continues a transient Markdown stream after releasing its prefix and highlighting caches", () => {
+		const theme = getMarkdownTheme();
+		const source = "A frozen paragraph.\n\n```ts\nconst first = 1;\nconst tail =";
+		const component = new Markdown(source, 0, 0, theme);
+		component.transientRenderCache = true;
+		const before = component.render(60);
+		component.releaseRenderCaches();
+		expect(component.transientRenderCache).toBe(true);
+		expect(component.render(60)).toEqual(before);
+
+		const next = `${source} 2;\nconst last = 3;\n\`\`\`\n\nA concluding paragraph.`;
+		component.setText(next);
+		const fresh = new Markdown(next, 0, 0, theme);
+		fresh.transientRenderCache = true;
+		expect(component.render(37)).toEqual(fresh.render(37));
+		component.transientRenderCache = false;
+		fresh.transientRenderCache = false;
+		expect(component.render(37)).toEqual(fresh.render(37));
+	});
+
+	it("releases hidden nested detail rows while retaining the disclosure body and expansion state", async () => {
+		const rendered: WeakRef<readonly string[]>[] = [];
+		class DetailText extends Text {
+			override render(width: number): readonly string[] {
+				const rows = super.render(width);
+				rendered.push(new WeakRef(rows));
+				return rows;
+			}
+		}
+		let bodyBuilds = 0;
+		const disclosure = new Disclosure({
+			summary: new Text("detail summary", 0, 0),
+			expanded: true,
+			body: () => {
+				bodyBuilds++;
+				const section = new Section({
+					title: "details",
+					ruleGlyph: "-",
+					ruleWidth: "fill",
+					body: new DetailText("Retained detail text wraps differently when the terminal width changes.", 0, 0),
+				});
+				const box = new Box(1, 0);
+				box.addChild(section);
+				return new Stack({ children: [{ content: new Row({ children: [{ content: box }] }) }] });
+			},
+		});
+		const transcript = new TranscriptContainer();
+		transcript.addChild(disclosure);
+		disclosure.render(80);
+		disclosure.setExpanded(false);
+		const retired = commitAll(transcript, 80);
+		expect(await becomesCollectible(rendered[0]!)).toBe(true);
+		expect(disclosure.expanded).toBe(false);
+		expect(replay(transcript, 80)).toEqual(retired);
+		disclosure.setExpanded(true);
+		const narrow = replay(transcript, 30);
+		expect(narrow.join("\n")).toContain("Retained detail text wraps");
+		expect(bodyBuilds).toBe(1);
+		expect(disclosure.expanded).toBe(true);
+		expect(await becomesCollectible(rendered.at(-1)!)).toBe(true);
+	});
+
+	it("releases user bubble zone rows without losing reactions or replay framing", async () => {
+		const user = new UserMessageComponent("A user prompt with enough text to wrap across narrow terminal rows.");
+		user.setReaction("✅");
+		const rendered = new WeakRef(user.render(80));
+		const transcript = new TranscriptContainer();
+		transcript.addChild(user);
+		const retired = commitAll(transcript, 80);
+		expect(await becomesCollectible(rendered)).toBe(true);
+		expect(replay(transcript, 80)).toEqual(retired);
+		expect(replay(transcript, 32).join("\n")).toContain("✅");
+	});
+
+	it("releases resized tail render rows while keeping committed history replayable", async () => {
+		const rendered: WeakRef<readonly string[]>[] = [];
+		const block = new Container();
+		block.addChild({
+			render: width => {
+				const rows = [`tail rendered at ${width}`];
+				rendered.push(new WeakRef(rows));
+				return rows;
+			},
+		});
+		const transcript = new TranscriptContainer();
+		transcript.addChild(block);
+		commitAll(transcript, 80);
+		expect(transcript.renderTail(50, 1)).toEqual(["tail rendered at 50"]);
+		expect(await becomesCollectible(rendered.at(-1)!)).toBe(true);
+		expect(replay(transcript, 80)).toEqual(["tail rendered at 80", ""]);
+	});
 });
 
 describe("write renderer streaming preview state", () => {
@@ -344,6 +587,89 @@ describe("write renderer streaming preview state", () => {
 		expect(rows).toEqual(fresh);
 		expect(writeToolRenderer.renderResult(result, renderState, uiTheme, args).render(80)).toEqual(fresh);
 	});
+});
+
+describe("retired edit and write formatting", () => {
+	beforeAll(async () => {
+		await initTheme(false);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const diff = "@@ -1,2 +1,2 @@\n-const value = 1;\n+const value = 2;\n const stable = true;";
+	const result = { content: [{ type: "text", text: "completed" }], details: { diff } };
+	const args = { path: "src/values.ts", content: WRITE_CONTENT };
+	const builders: { name: string; slots: number; build: (theme: Theme) => Component | undefined }[] = [
+		{
+			name: "write call",
+			slots: 1,
+			build: theme => writeToolRenderer.renderCall(args, { expanded: true, isPartial: true }, theme),
+		},
+		{
+			name: "write result",
+			slots: 1,
+			build: theme =>
+				writeToolRenderer.renderResult(
+					{ ...result, details: {} },
+					{ expanded: true, isPartial: false },
+					theme,
+					args,
+				),
+		},
+		{
+			name: "multi-file edit call",
+			slots: 2,
+			build: theme =>
+				editToolRenderer.renderCall(
+					{ path: "src/values.ts", previewDiff: diff },
+					{
+						expanded: true,
+						isPartial: true,
+						renderContext: {
+							perFileDiffPreview: [
+								{ path: "src/values.ts", diff },
+								{ path: "src/other.ts", diff: diff.replace("value", "other") },
+							],
+						},
+					},
+					theme,
+				),
+		},
+		{
+			name: "edit result",
+			slots: 3,
+			build: theme => editToolRenderer.renderResult(result, { expanded: true, isPartial: false }, theme, args),
+		},
+	];
+
+	for (const { name, slots, build } of builders) {
+		it(`recomputes released ${name} formatting only when replayed and preserves its rows`, async () => {
+			const theme = await getThemeByName("dark");
+			if (!theme) throw new Error("expected the dark theme");
+			const format = renderUtils.cachedRenderedString;
+			let formats = 0;
+			spyOn(renderUtils, "cachedRenderedString").mockImplementation(
+				(cache, theme, expanded, salt, content, render) =>
+					format(cache, theme, expanded, salt, content, () => {
+						formats++;
+						return render();
+					}),
+			);
+			const component = build(theme);
+			if (!component) throw new Error(`expected the ${name} card`);
+			const rows = component.render(80);
+			expect(formats).toBe(slots);
+			expect(component.render(80)).toEqual(rows);
+			expect(formats).toBe(slots);
+
+			component.releaseRenderCaches?.();
+			expect(formats).toBe(slots);
+			expect(component.render(80)).toEqual(rows);
+			expect(formats).toBe(slots * 2);
+		});
+	}
 });
 
 /**

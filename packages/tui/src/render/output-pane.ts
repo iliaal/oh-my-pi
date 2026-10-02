@@ -303,6 +303,8 @@ export class OutputPane implements Component {
 	}
 
 	releaseRenderCaches(): void {
+		this.#renderKey = "";
+		this.#text.setText("");
 		this.#text.releaseRenderCaches();
 	}
 

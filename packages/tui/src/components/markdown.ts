@@ -1906,6 +1906,14 @@ export class Markdown implements Component {
 		this.#cachedLines = undefined;
 	}
 
+	releaseRenderCaches(): void {
+		this.invalidate();
+		this.#dropStreamPrefix();
+		this.#streamingHighlightCache = undefined;
+		this.#fastTail = undefined;
+		this.#lastTailCapture = undefined;
+	}
+
 	/**
 	 * The unrendered source as an `md` node, `stream` while the streaming
 	 * (transient) cache is on. Append-only growth yields a fresh node of the
@@ -1921,26 +1929,6 @@ export class Markdown implements Component {
 		const described = md(source, stream ? { stream: true } : undefined);
 		this.#native = { text: this.#text, stream, node: described };
 		return described;
-	}
-
-	/**
-	 * Drop the L1 rows and, once the text is final (transient rendering off),
-	 * the streaming lex/row/highlight state: only transient renders read it,
-	 * and a later stream re-derives it from a full lex, as after a non-append
-	 * edit.
-	 */
-	releaseRenderCaches(): void {
-		this.#cachedText = undefined;
-		this.#cachedWidth = undefined;
-		this.#cachedLines = undefined;
-		if (this.#transientRenderCache) return;
-		this.#streamPrefixText = undefined;
-		this.#streamPrefixTokens = undefined;
-		this.#streamPrefixLineCache = undefined;
-		this.#tailRowCache = undefined;
-		this.#streamingHighlightCache = undefined;
-		this.#fastTail = undefined;
-		this.#lastTailCapture = undefined;
 	}
 
 	/**

@@ -542,6 +542,7 @@ export class AssistantMessageComponent extends Container {
 	override releaseRenderCaches(): void {
 		super.releaseRenderCaches();
 		this.#dropStableRenders();
+		this.#emergencyText?.releaseRenderCaches();
 	}
 
 	setHideThinkingBlock(hide: boolean): void {

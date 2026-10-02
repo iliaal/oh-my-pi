@@ -1159,6 +1159,14 @@ export function invalidateRenderedStringCache(cache: RenderedStringCache): void 
 	cache.theme = null;
 }
 
+export function releaseRenderedStringCache(cache: RenderedStringCache): void {
+	cache.theme = null;
+	cache.expanded = false;
+	cache.salt = "";
+	cache.content = "";
+	cache.value = "";
+}
+
 /** Reuse a rendered string while its theme, expansion, content, and salt match. */
 export function cachedRenderedString(
 	cache: RenderedStringCache | undefined,

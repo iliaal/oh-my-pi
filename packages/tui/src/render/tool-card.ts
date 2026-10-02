@@ -389,6 +389,8 @@ export class ToolCard implements Component {
 	releaseRenderCaches(): void {
 		this.#block.invalidate();
 		this.#lastBlockOptions = undefined;
+		this.#plainKey = "";
+		this.#plainText.setText("");
 		this.#plainText.releaseRenderCaches();
 		for (const child of this.#renderedChildren) child.releaseRenderCaches?.();
 		this.#options.onReleaseRenderCaches?.();
