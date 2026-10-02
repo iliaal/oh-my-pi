@@ -5,6 +5,9 @@
 ### Changed
 
 - Reduced syntax-highlighting startup work by bundling the complete precompiled grammar set.
+### Fixed
+
+- Limited retained edit snapshot buffers to 64 MiB, including Unicode text and read provenance.
 
 ## [18.4.10] - 2026-10-02
 
