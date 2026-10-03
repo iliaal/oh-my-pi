@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { ConcatSink, getBlobsDir, isEnoent, isEnotdir, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { ConcatSink, getBlobsDir, isEisdir, isEnoent, isEnotdir, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
 import {
@@ -29,6 +29,60 @@ const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
 const BLOB_READ_CONCURRENCY = 8;
+
+/**
+ * Complete optional accounting fields from persisted/imported assistant turns.
+ * Complete provider usage is left untouched; missing prices never discard reported tokens.
+ */
+export function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+	const usage = message.usage;
+	if (
+		usage &&
+		usage.input !== undefined &&
+		usage.output !== undefined &&
+		usage.cacheRead !== undefined &&
+		usage.cacheWrite !== undefined &&
+		usage.totalTokens !== undefined &&
+		usage.cost?.input !== undefined &&
+		usage.cost.output !== undefined &&
+		usage.cost.cacheRead !== undefined &&
+		usage.cost.cacheWrite !== undefined &&
+		usage.cost.total !== undefined
+	) {
+		return false;
+	}
+	const input = usage?.input ?? 0;
+	const output = usage?.output ?? 0;
+	const cacheRead = usage?.cacheRead ?? 0;
+	const cacheWrite = usage?.cacheWrite ?? 0;
+	const cost = usage?.cost;
+	message.usage = {
+		...usage,
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		totalTokens:
+			usage?.totalTokens ??
+			input +
+				output +
+				cacheRead +
+				cacheWrite +
+				(usage?.orchestration?.input ?? 0) +
+				(usage?.orchestration?.cacheRead ?? 0) +
+				(usage?.orchestration?.output ?? 0),
+		cost: {
+			...cost,
+			input: cost?.input ?? 0,
+			output: cost?.output ?? 0,
+			cacheRead: cost?.cacheRead ?? 0,
+			cacheWrite: cost?.cacheWrite ?? 0,
+			total:
+				cost?.total ?? (cost?.input ?? 0) + (cost?.output ?? 0) + (cost?.cacheRead ?? 0) + (cost?.cacheWrite ?? 0),
+		},
+	};
+	return true;
+}
 
 export interface VisitEntriesFromFileStreamOptions {
 	/** Stop after the visitor returns `false`. */
@@ -111,6 +165,32 @@ export function parseSessionContent(content: string): SessionLoadResult {
 		sourceSize: Buffer.byteLength(content, "utf8"),
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
+}
+
+/** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
+const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+
+/**
+ * The session id in `filePath`'s header, or `undefined` when there is no file
+ * there or it does not start with a valid session header. Reads at most one
+ * record and {@link SESSION_HEADER_READ_LIMIT} bytes.
+ */
+export async function readSessionHeaderId(filePath: string): Promise<string | undefined> {
+	let id: string | undefined;
+	try {
+		await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				if (isValidSessionHeader(entry)) id = entry.id;
+				return false;
+			},
+			{ maxRecords: 1, maxBytes: SESSION_HEADER_READ_LIMIT },
+		);
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
+		throw err;
+	}
+	return id;
 }
 
 /** Parse session JSONL and visit each entry without retaining prior entries. */
