@@ -10,6 +10,10 @@
 ### Fixed
 
 - Reduced rendering work while long Markdown lists stream, preserving nested items, numbering, and reference links ([#13701](https://github.com/can1357/oh-my-pi/pull/13701) by [@iliaal](https://github.com/iliaal)).
+### Fixed
+
+- Reduced native terminal memory usage after images and previews are discarded.
+
 ## [18.6.0] - 2026-10-03
 
 ### Fixed
