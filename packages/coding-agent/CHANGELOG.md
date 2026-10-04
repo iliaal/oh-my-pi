@@ -6,6 +6,10 @@
 
 - Reduced idle memory use in standalone binaries and after refreshing the model catalog ([#14252](https://github.com/can1357/oh-my-pi/pull/14252) by [@iliaal](https://github.com/iliaal)).
 
+### Fixed
+
+- Released obsolete model catalogs after refreshes and provider changes without waiting for the model picker to reopen ([#14317](https://github.com/can1357/oh-my-pi/pull/14317) by [@iliaal](https://github.com/iliaal)).
+
 ## [18.6.0] - 2026-10-03
 
 ### Added
