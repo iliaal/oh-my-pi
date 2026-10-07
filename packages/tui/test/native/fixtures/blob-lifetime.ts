@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Image, ImageBudget } from "../../../src/components/image";
-import { base64ImageNode, getNativeBlob } from "../../../src/native/blobs";
+import { base64ImageNode, getNativeBlob, nativeImageNode } from "../../../src/native/blobs";
 import { col } from "../../../src/native/describe";
 import { SnapcompactShapePreview } from "../../../src/overlays/snapcompact-shape-preview";
 import { AttachmentChipsBand } from "../../../src/prompt/attachment-chips";
@@ -17,13 +17,8 @@ const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect 
 function component(): Component {
 	if (process.argv[2] === "snapcompact") return new SnapcompactShapePreview("auto");
 	if (process.argv[2] === "svg") {
-		const view = writeToolRenderer.describeResult(
-			{ content: [{ type: "text", text: "Wrote preview.svg" }] },
-			{ expanded: false, isPartial: false },
-			{ path: "preview.svg", content: SVG },
-		);
-		assert.ok(view);
-		return { describe: () => col(view.body ?? []), render: () => [] };
+		const image = nativeImageNode(new TextEncoder().encode(SVG), "image/svg+xml");
+		return { describe: () => image, render: () => [] };
 	}
 	if (process.argv[2] === "image") return new Image(PNG, "image/png", { fallbackColor: text => text });
 	if (process.argv[2] === "attachment") {
@@ -77,16 +72,46 @@ async function discard(): Promise<{ reference: WeakRef<Uint8Array>; harness: Tsp
 	}
 }
 
+async function verifySvgWrite(): Promise<void> {
+	const view = writeToolRenderer.describeResult(
+		{ content: [{ type: "text", text: "Wrote preview.svg" }] },
+		{ expanded: false, isPartial: false },
+		{ path: "preview.svg", content: SVG },
+	);
+	assert.ok(view);
+	const write = { describe: () => col(view.body ?? []), render: () => [] };
+	const harness = await TspHarness.start(tui => tui.addChild(write));
+	try {
+		const figure = harness.find(node => node.k === "md");
+		assert.ok(figure?.k === "md");
+		assert.equal(figure.p?.text, `\`\`\`svg\n${SVG}\n\`\`\``);
+		assert.equal(harness.terminal.blobs.size, 0, "SVG writes must not upload image blobs");
+		harness.tui.removeChild(write);
+		await harness.render();
+		assert.equal(
+			harness.find(node => node.k === "md"),
+			undefined,
+		);
+		assert.deepEqual(harness.errors, []);
+	} finally {
+		harness.stop();
+	}
+}
+
 await initTheme(false);
-const { reference, harness } = await discard();
-const deadline = performance.now() + 3_000;
-let collected = false;
-do {
-	// A dereferenced WeakRef target remains live until the next event-loop turn.
-	await Bun.sleep(0);
-	Bun.gc(true);
-	collected = reference.deref() === undefined;
-} while (!collected && performance.now() < deadline);
-harness.stop();
-assert.equal(collected, true, "discarded native image bytes are still retained after their component was removed");
+if (process.argv[2] === "svg-write") {
+	await verifySvgWrite();
+} else {
+	const { reference, harness } = await discard();
+	const deadline = performance.now() + 3_000;
+	let collected = false;
+	do {
+		// A dereferenced WeakRef target remains live until the next event-loop turn.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		collected = reference.deref() === undefined;
+	} while (!collected && performance.now() < deadline);
+	harness.stop();
+	assert.equal(collected, true, "discarded native image bytes are still retained after their component was removed");
+}
 process.stdout.write("verified\n");
