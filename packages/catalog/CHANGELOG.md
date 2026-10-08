@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
-### Changed
+## [18.8.6] - 2026-10-08
 
-- Reduced memory retained after loading the model catalog cache ([#14252](https://github.com/can1357/oh-my-pi/pull/14252) by [@iliaal](https://github.com/iliaal)).
+### Added
+
+- Added prompt-cache lookback support for Claude models across all hosts, including the public `prompt-cache-lookback` catalog axis and `resolvePromptCacheLookback` API.
+
+### Fixed
+
+- Fixed model discovery when providers publish models before they are recognized by the catalog; unsupported models are now skipped with a warning so other available models remain discoverable.
 
 ## [18.8.5] - 2026-10-08
 

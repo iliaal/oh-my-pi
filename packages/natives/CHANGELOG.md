@@ -9,7 +9,7 @@
 ### Fixed
 
 - Limited retained edit snapshot buffers to 64 MiB, including Unicode text and read provenance ([#14106](https://github.com/can1357/oh-my-pi/pull/14106) by [@iliaal](https://github.com/iliaal)).
-- Reduced memory used for Jev token counting without changing token counts ([#14335](https://github.com/can1357/oh-my-pi/pull/14335) by [@iliaal](https://github.com/iliaal)).
+
 ## [18.8.4] - 2026-10-08
 
 ### Fixed
