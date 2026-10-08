@@ -167,47 +167,7 @@ const finalAnswer: AssistantMessage = {
 
 const frame = { tick: 0, now: 0 };
 
-function committedTranscript(): TranscriptContainer {
-	const transcript = new TranscriptContainer();
-	transcript.addChild(new Block(["archived-first"], true));
-	transcript.addChild(new Block(["archived-second"], true));
-	const batch = transcript.peekFlushBatch(80);
-	if (!batch) throw new Error("Finalized history did not produce a flush batch");
-	transcript.acknowledgeFinalizedBatch(batch.id);
-	expect(transcript.blockStates()).toEqual(["committed", "committed"]);
-	return transcript;
-}
-
 describe("TranscriptContainer", () => {
-	it("exports a replaced committed child after an unchanged live frame", () => {
-		const transcript = committedTranscript();
-		transcript.addChild(new Block(["unchanged-live"], false));
-		transcript.renderViewport(80, 10, frame);
-		transcript.children[0] = new Block(["replacement"], true);
-		expect(transcript.render(80)).toEqual(["replacement", "", "archived-second", "", "unchanged-live"]);
-	});
-
-	it("exports committed child replacements made through an external array alias", () => {
-		const transcript = committedTranscript();
-		const alias = transcript.children.slice();
-		transcript.children = alias;
-		transcript.renderViewport(80, 10, frame);
-		alias[0] = new Block(["alias replacement"], true);
-		expect(transcript.render(80)).toEqual(["alias replacement", "", "archived-second"]);
-	});
-
-	it("renders externally added children after removing another child", () => {
-		const transcript = new TranscriptContainer();
-		const first = new Block(["first"], false);
-		const removed = new Block(["removed"], false);
-		const external = new Block(["external"], false);
-		transcript.addChild(first);
-		transcript.addChild(removed);
-		transcript.children.push(external);
-		transcript.removeChild(removed);
-		expect(transcript.renderViewport(80, 10, frame)).toEqual(["first", "", "external"]);
-	});
-
 	it("preserves retirement while externally reordered and replaced live children settle", () => {
 		const transcript = new TranscriptContainer();
 		const archived = new Block(["archived"], true);

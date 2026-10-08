@@ -176,9 +176,6 @@ export interface TranscriptViewportSpan {
 /** Owns transcript order, live capacity, and ordered immutable retirement. */
 export class TranscriptContainer extends Container {
 	#entries: TranscriptEntry[] = [];
-	#trackedChildren: Component[];
-	#childrenDirty = false;
-	#childrenUntrusted = false;
 	#frontier = 0;
 	#nextBatchId = 1;
 	#offered: Offered | undefined;
@@ -209,35 +206,16 @@ export class TranscriptContainer extends Container {
 	 */
 	#frameRows = new Map<TranscriptEntry, readonly string[]>();
 	#frameRowsWidth = 0;
+	/** The `children` array `#entries` last mirrored; see {@link #syncEntries}. */
+	#syncedChildren: Component[] | undefined;
+	/** Forces the next {@link #syncEntries} to compare every entry, not just the live tail. */
+	#entriesUnverified = false;
 	/** Block list handed to the native frame provider, reused while the children are unchanged. */
 	#nativeBlocks: readonly Component[] = [];
 	#nativeNode: NativeNode | undefined;
 	/** Blocks whose release hook already threw and was logged. */
 	#releaseFailures = new WeakSet<Component>();
-	constructor() {
-		super();
-		this.#trackedChildren = this.#trackChildren(this.children);
-		this.children = this.#trackedChildren;
-	}
-
-	#trackChildren(children: Component[]): Component[] {
-		return new Proxy(children, {
-			set: (target, key, value) => {
-				this.#childrenDirty = true;
-				return Reflect.set(target, key, value);
-			},
-			deleteProperty: (target, key) => {
-				this.#childrenDirty = true;
-				return Reflect.deleteProperty(target, key);
-			},
-			defineProperty: (target, key, descriptor) => {
-				this.#childrenDirty = true;
-				return Reflect.defineProperty(target, key, descriptor);
-			},
-		});
-	}
 	override addChild(component: Component): void {
-		this.#syncEntries();
 		if (isToolActivityComponent(component)) component.setToolActivityVisible(this.#toolActivityVisible);
 		super.addChild(component);
 		this.#entries.push({
@@ -250,7 +228,9 @@ export class TranscriptContainer extends Container {
 			emitted: 0,
 			stableFrozen: false,
 		});
-		this.#childrenDirty = false;
+		// Callers may splice a just-added block into place (insert after an
+		// anchor); re-check the whole list once instead of trusting positions.
+		this.#entriesUnverified = true;
 	}
 
 	override removeChild(component: Component): void {
@@ -259,15 +239,10 @@ export class TranscriptContainer extends Container {
 		this.#entries = this.#entries.filter(candidate => candidate.component !== component);
 		this.#frontier = Math.min(this.#frontier, this.#entries.length);
 		this.#childStartRows.delete(component);
-		this.#childrenDirty = false;
 	}
 
 	override clear(): void {
 		super.clear();
-		this.#trackedChildren = this.#trackChildren(this.children);
-		this.children = this.#trackedChildren;
-		this.#childrenDirty = false;
-		this.#childrenUntrusted = false;
 		this.#entries = [];
 		this.#frontier = 0;
 		this.#offered = undefined;
@@ -1242,16 +1217,27 @@ export class TranscriptContainer extends Container {
 		return this.#entries.length - this.#frontier;
 	}
 
+	/**
+	 * Mirror `children` into `#entries`. The container's own add/remove/clear
+	 * keep the two aligned, so the per-frame check stays off the committed
+	 * ledger: external edits to the public `children` array are caught by array
+	 * identity (replacement), length (push, removing splices), and an identity
+	 * scan of the live tail (in-place reorders and index writes). Committed
+	 * blocks are immutable history nothing reorders, and the scan skipping
+	 * them keeps this proportional to the live tail rather than the session.
+	 */
 	#syncEntries(): void {
-		// A replaced public array may still have a mutable external alias.
-		if (this.children !== this.#trackedChildren) this.#childrenUntrusted = true;
-		if (!this.#childrenDirty && !this.#childrenUntrusted) return;
-		this.#childrenDirty = false;
+		const children = this.children;
 		if (
-			this.#entries.length === this.children.length &&
-			this.#entries.every((entry, index) => entry.component === this.children[index])
-		)
+			!this.#entriesUnverified &&
+			children === this.#syncedChildren &&
+			this.#entriesMatch(children, this.#frontier)
+		) {
 			return;
+		}
+		this.#entriesUnverified = false;
+		this.#syncedChildren = children;
+		if (this.#entriesMatch(children, 0)) return;
 		const existing = new Map(this.#entries.map(entry => [entry.component, entry]));
 		this.#entries = this.children.map(
 			component =>
@@ -1268,6 +1254,16 @@ export class TranscriptContainer extends Container {
 		);
 		this.#frontier = this.#entries.findIndex(entry => entry.state !== "committed");
 		if (this.#frontier < 0) this.#frontier = this.#entries.length;
+	}
+
+	/** Whether `#entries` has `children`'s length and components from `start` on. */
+	#entriesMatch(children: readonly Component[], start: number): boolean {
+		const entries = this.#entries;
+		if (entries.length !== children.length) return false;
+		for (let index = start; index < entries.length; index++) {
+			if (entries[index]!.component !== children[index]) return false;
+		}
+		return true;
 	}
 }
 

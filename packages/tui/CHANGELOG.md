@@ -5,7 +5,6 @@
 ### Changed
 
 - Reduced memory held by retired transcript history in long sessions ([#13632](https://github.com/can1357/oh-my-pi/pull/13632) by [@iliaal](https://github.com/iliaal)).
-- Reduced repaint CPU use as transcripts grow ([#13243](https://github.com/can1357/oh-my-pi/pull/13243) by [@iliaal](https://github.com/iliaal)).
 
 ### Fixed
 
