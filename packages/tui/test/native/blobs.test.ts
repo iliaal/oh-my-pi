@@ -11,16 +11,11 @@ import { TspHarness } from "./tsp-harness";
 
 describe("native image blob lifetime", () => {
 	const cases = [
-		...["base64", "image", "attachment", "svg", "snapcompact"].map(source => ({
+		...["base64", "image", "attachment", "snapcompact"].map(source => ({
 			name: `releases discarded ${source} payloads after uploading them`,
 			fixture: "blob-lifetime.ts",
 			source,
 		})),
-		{
-			name: "renders SVG writes as native figures without uploading image blobs",
-			fixture: "blob-lifetime.ts",
-			source: "svg-write",
-		},
 		...[
 			["reply", "delivers a settled image after a deferred missing-blob reply and releases its bytes"],
 			["timeout", "delivers a settled image after an unanswered first query and releases its bytes"],

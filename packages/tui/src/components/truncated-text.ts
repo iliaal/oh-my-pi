@@ -41,6 +41,11 @@ export class TruncatedText implements Component {
 		this.#cachedLines = undefined;
 	}
 
+	releaseRenderCaches(): void {
+		this.#cachedWidth = -1;
+		this.#cachedLines = undefined;
+	}
+
 	/** First line only, clamped to one visual line with an end ellipsis. */
 	describe(_cx: DescribeContext): NativeNode {
 		if (this.#native) return this.#native;
@@ -48,11 +53,6 @@ export class TruncatedText implements Component {
 		const firstLine = newlineIndex === -1 ? this.#text : this.#text.slice(0, newlineIndex);
 		this.#native = text(styledSpans(firstLine), { wrap: "none", truncate: "end", lines: 1 });
 		return this.#native;
-	}
-
-	releaseRenderCaches(): void {
-		this.#cachedWidth = -1;
-		this.#cachedLines = undefined;
 	}
 
 	render(width: number): readonly string[] {

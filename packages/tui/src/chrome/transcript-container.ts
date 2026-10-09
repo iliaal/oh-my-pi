@@ -206,6 +206,7 @@ export class TranscriptContainer extends Container {
 	 */
 	#frameRows = new Map<TranscriptEntry, readonly string[]>();
 	#frameRowsWidth = 0;
+	#releaseFailures = new WeakSet<Component>();
 	/** The `children` array `#entries` last mirrored; see {@link #syncEntries}. */
 	#syncedChildren: Component[] | undefined;
 	/** Forces the next {@link #syncEntries} to compare every entry, not just the live tail. */
@@ -213,8 +214,6 @@ export class TranscriptContainer extends Container {
 	/** Block list handed to the native frame provider, reused while the children are unchanged. */
 	#nativeBlocks: readonly Component[] = [];
 	#nativeNode: NativeNode | undefined;
-	/** Blocks whose release hook already threw and was logged. */
-	#releaseFailures = new WeakSet<Component>();
 	override addChild(component: Component): void {
 		if (isToolActivityComponent(component)) component.setToolActivityVisible(this.#toolActivityVisible);
 		super.addChild(component);
@@ -585,7 +584,10 @@ export class TranscriptContainer extends Container {
 			popLoopPhase();
 		}
 		this.#replayPending = false;
-		if (rows.length === 0) return undefined;
+		if (rows.length === 0) {
+			this.#releaseCommittedRenderCaches();
+			return undefined;
+		}
 		const batch: HistoryBatch = { id: this.#nextBatchId++, rows, kind: "replay" };
 		this.#offered = { batch, kind: "replay" };
 		return batch;
@@ -749,6 +751,8 @@ export class TranscriptContainer extends Container {
 				this.#retireEntry(this.#entries[index]!);
 			}
 			this.#frontier = offered.end;
+		} else {
+			this.#releaseCommittedRenderCaches();
 		}
 		this.#offered = undefined;
 		if (this.#replayRequested) this.#startReplay();
@@ -1023,7 +1027,6 @@ export class TranscriptContainer extends Container {
 				if (rows.length > 0) rows.push("");
 				rows.push(...block);
 			}
-			if (entry.state === "committed") this.#releaseRenderCaches(entry);
 			if (budgetMs !== undefined && performance.now() - startedAt >= budgetMs) break;
 		}
 		if (trailingBlank && rows.length > 0) rows.push("");
@@ -1063,13 +1066,12 @@ export class TranscriptContainer extends Container {
 		this.#releaseRenderCaches(entry);
 	}
 
-	/**
-	 * A committed block renders again only when a replay or a full semantic
-	 * render needs its rows, and each of those releases it again. Between them
-	 * its memoized rows and parse state are dead weight that grows with session
-	 * length. A throwing hook is component code failing, not a ledger event: it
-	 * is logged once and never aborts a retirement or a replay.
-	 */
+	#releaseCommittedRenderCaches(): void {
+		for (let index = 0; index < this.#frontier; index++) {
+			this.#releaseRenderCaches(this.#entries[index]!);
+		}
+	}
+
 	#releaseRenderCaches(entry: TranscriptEntry): void {
 		const release = entry.component.releaseRenderCaches;
 		if (release === undefined) return;

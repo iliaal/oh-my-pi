@@ -2023,7 +2023,6 @@ export class Markdown implements Component {
 		this.#streamingHighlightCache = undefined;
 		this.#fastTail = undefined;
 		this.#lastTailCapture = undefined;
-		this.#native = undefined;
 	}
 
 	/**

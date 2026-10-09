@@ -132,8 +132,11 @@ impl StoredSnapshot {
 		let text_bytes =
 			(snapshot.text.len() + 2 * size_of::<usize>()).next_multiple_of(size_of::<usize>());
 		let seen_bytes = snapshot.seen_lines.as_ref().map_or(0, |lines| {
-			// BTreeSet does not expose node capacity; include an allowance for
-			// links and unused slots.
+			// BTreeSet does not expose its nodes. Half-full u32 leaves (56 B, 5 of
+			// 11 keys) cost about 11 B per key and internal nodes at most 6 B
+			// more, so 20 B per line is an upper bound; sorted inserts
+			// pack nodes and overcount up to 4×, which only evicts
+			// sooner.
 			2 * size_of::<usize>()
 				+ size_of::<BTreeSet<u32>>()
 				+ lines.len() * (size_of::<u32>() + 2 * size_of::<usize>())
@@ -389,6 +392,9 @@ impl EditStore {
 		let mut hashes = BTreeSet::new();
 		merged.retain(|version| hashes.insert(version.snapshot.hash.clone()));
 		merged.truncate(max_versions);
+		// `extend` can leave room for both histories; keep only the slots a path
+		// may use.
+		merged.shrink_to(max_versions);
 		let history = PathHistory { versions: merged, touched };
 		let path = to.to_owned();
 		state.retained_bytes += history.retained_bytes(path.capacity());
@@ -546,7 +552,8 @@ mod tests {
 
 	#[test]
 	fn provenance_growth_evicts_older_history_without_discarding_current() {
-		let store = EditStore::with_limits(10, 4, 14_000);
+		// 64-bit: 8_004 text + 124 metadata + 8 slots; 299 lines add 5_980 B.
+		let store = EditStore::with_limits(10, 4, 8_128 + 8 * size_of::<StoredSnapshot>());
 		let old = Path::new("old");
 		let current = Path::new("current");
 		store.record(old, &"x".repeat(8_000), None);
@@ -629,7 +636,8 @@ mod tests {
 
 	#[test]
 	fn unicode_budget_survives_promotion_and_version_truncation() {
-		let store = EditStore::with_limits(10, 2, 7_200);
+		// 64-bit: a + b = 6_000 text + 125 metadata + 8 slots; c adds 1_310 B.
+		let store = EditStore::with_limits(10, 2, 6_125 + 8 * size_of::<StoredSnapshot>());
 		let a = Path::new("a");
 		let b = Path::new("b");
 		let emoji = "😀".repeat(500);
@@ -638,12 +646,14 @@ mod tests {
 		store.record(a, &emoji, None);
 		store.record(a, &accented, None);
 		store.record(b, &"abc".repeat(1_000), None);
-		store.record(a, &emoji, None);
+		store.record(a, &emoji, None); // Promotion does not add a version.
 		store.record(a, &replacement, None);
 		assert!(store.by_content(a, &accented).is_none());
 		assert!(store.by_content(a, &emoji).is_some());
 		assert!(store.head(b).is_some());
 		store.record_seen_lines(a, &file_hash(&replacement), &[1]);
+		assert!(store.head(b).is_some());
+		assert!(store.head(a).is_some());
 		store.record(Path::new("c"), &"c".repeat(1_000), None);
 		assert!(store.head(b).is_none());
 		assert_eq!(&*store.head(a).unwrap().text, replacement);
@@ -652,7 +662,8 @@ mod tests {
 
 	#[test]
 	fn invalidation_and_eviction_release_their_budget() {
-		let store = EditStore::with_limits(10, 2, 4_096);
+		// 64-bit: next + last = 3_400 text + 120 metadata + 8 slots.
+		let store = EditStore::with_limits(10, 2, 3_520 + 8 * size_of::<StoredSnapshot>());
 		store.record(Path::new("old"), &"😀".repeat(600), None);
 		store.record(Path::new("next"), &"é".repeat(1_200), None);
 		assert!(store.head(Path::new("old")).is_none());
@@ -660,7 +671,7 @@ mod tests {
 		assert!(store.head(Path::new("next")).is_some());
 		assert!(store.head(Path::new("last")).is_some());
 		store.invalidate(Path::new("next"));
-		store.invalidate(Path::new("next"));
+		store.invalidate(Path::new("next")); // An absent history releases nothing.
 		store.record(Path::new("replacement"), &"😀".repeat(600), None);
 		assert!(store.head(Path::new("last")).is_some());
 		assert!(store.head(Path::new("replacement")).is_some());
@@ -668,7 +679,10 @@ mod tests {
 
 	#[test]
 	fn relocation_releases_duplicate_and_truncated_versions() {
-		let store = EditStore::with_limits(10, 2, 11_000);
+		// 64-bit: initially 8_632 data + 12 slots, 504 B less two slots under the
+		// limit. Relocation leaves `to` two slots, so after the filler
+		// 9_112 data + 10 slots sit 24 B under it.
+		let store = EditStore::with_limits(10, 2, 9_136 + 10 * size_of::<StoredSnapshot>());
 		let from = Path::new("from");
 		let to = Path::new("to");
 		let emoji = "😀".repeat(500);
@@ -679,7 +693,7 @@ mod tests {
 		store.record(to, &"abc".repeat(500), None);
 		store.record(Path::new("other"), &"wxyz".repeat(500), None);
 		store.relocate(from, to);
-		store.relocate(to, to);
+		store.relocate(to, to); // Self-relocation preserves the budget.
 		store.relocate(Path::new("missing"), to);
 		store.record(Path::new("filler"), &"1234".repeat(1_000), None);
 		assert!(store.head(from).is_none());
