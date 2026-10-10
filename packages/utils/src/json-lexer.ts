@@ -226,8 +226,12 @@ export class JsonLexer {
 		let nextQuote = -1;
 		let nextBackslash = -1;
 		while (i < n) {
-			const c0 = s.charCodeAt(i);
-			if (c0 !== BACKSLASH && c0 !== quote && n - i > STRING_BULK_SCAN_MIN) {
+			let cc = s.charCodeAt(i);
+			if (cc !== BACKSLASH && cc !== quote) {
+				if (i - runStart < STRING_BULK_SCAN_MIN || n - i <= STRING_BULK_SCAN_MIN) {
+					i++;
+					continue;
+				}
 				if (nextQuote < i) {
 					const q = s.indexOf(quoteChar, i);
 					nextQuote = q === -1 ? n : q;
@@ -238,11 +242,7 @@ export class JsonLexer {
 				}
 				i = nextQuote < nextBackslash ? nextQuote : nextBackslash;
 				if (i >= n) break;
-			}
-			const cc = s.charCodeAt(i);
-			if (cc !== BACKSLASH && cc !== quote) {
-				i++;
-				continue;
+				cc = s.charCodeAt(i);
 			}
 			if (cc === quote) {
 				const look = lenient ? this.#quoteLookahead(i + 1) : QuoteLook.Closes;
