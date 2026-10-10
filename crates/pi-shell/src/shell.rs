@@ -5737,6 +5737,29 @@ mod tests {
 
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
+	async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = tempfile::tempdir().expect("temp dir");
+		let script = dir.path().join("plain-script");
+		std::fs::write(&script, "printf '%s|%s|%s\\n' \"$1\" \"$2\" \"$SCRIPT_TOKEN\"\nexit 23\n")
+			.expect("write executable text");
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+			.expect("make script executable");
+		for invocation in ["./plain-script", "plain-script"] {
+			let (result, output) = execute_captured(format!(
+				"cd {} && SCRIPT_TOKEN=from-env PATH=\"$PWD:$PATH\" {invocation} 'two words' \
+				 ';literal' > captured; status=$?; cat captured; exit \"$status\"",
+				quote_arg(dir.path().to_str().expect("utf8 path")),
+			))
+			.await;
+			assert_eq!(result.exit_code, Some(23), "{invocation}: {output}");
+			assert_eq!(output, "two words|;literal|from-env\n", "{invocation}");
+		}
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
 	async fn external_command_receives_shell_resource_limit() {
 		let (result, output) =
 			execute_captured("ulimit -S -n 64 && sh -c 'ulimit -S -n'".into()).await;
