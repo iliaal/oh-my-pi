@@ -5735,6 +5735,24 @@ mod tests {
 		assert_eq!(host_umask(), before, "the host process umask must not change");
 	}
 
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn external_command_receives_shell_resource_limit() {
+		let (result, output) =
+			execute_captured("ulimit -S -n 64 && sh -c 'ulimit -S -n'".into()).await;
+		assert_eq!(result.exit_code, Some(0), "{output}");
+		assert_eq!(output.trim(), "64");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn external_command_receives_extra_file_descriptor() {
+		let (result, output) =
+			execute_captured("sh -c 'printf descriptor-output >&3' 3>&1".into()).await;
+		assert_eq!(result.exit_code, Some(0), "{output}");
+		assert_eq!(output, "descriptor-output");
+	}
+
 	/// The `xargs` builtin spawns real child processes, but their stdout must
 	/// flow back into the shell pipeline (ctx streams, not the host fds), items
 	/// must batch per `-n`, and a failing invocation must surface GNU's 123.
