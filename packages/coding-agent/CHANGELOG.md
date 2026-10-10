@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Compacted Read directory listings while retaining file sizes and relative modification times ([#9062](https://github.com/can1357/oh-my-pi/pull/9062) by [@MikeeI](https://github.com/MikeeI)).
+
 ## [18.8.9] - 2026-10-10
 
 ### Added
