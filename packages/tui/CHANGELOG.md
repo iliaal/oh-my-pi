@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Reduced transcript bookkeeping when assistant text appears between tool results in long sessions ([#14344](https://github.com/can1357/oh-my-pi/pull/14344) by [@F0Rextasy](https://github.com/F0Rextasy))
 - Reduced the time to rebuild long transcripts with repeated wait polls or todo updates ([#13767](https://github.com/can1357/oh-my-pi/pull/13767) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed

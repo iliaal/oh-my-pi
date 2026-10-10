@@ -211,6 +211,48 @@ describe("TranscriptContainer", () => {
 		expect(transcript.blockModes()).toEqual(["mutable", "appendOnly"]);
 	});
 
+	it("inserts after an offered append-only block without replaying its emitted prefix", () => {
+		const transcript = new TranscriptContainer();
+		const archived = new Block(["archived"], true);
+		transcript.addChild(archived);
+		const committed = transcript.peekFlushBatch(80)!;
+		transcript.acknowledgeFinalizedBatch(committed.id);
+		const append = new AppendBlock(["stable", "tail"], ["stable"]);
+		const last = new Block(["last"], false);
+		transcript.addChild(append);
+		transcript.addChild(last);
+		const offered = transcript.peekFinalizedBatch(80, 0)!;
+		expect(offered.rows).toEqual(["stable"]);
+		transcript.insertChildAt(new Block(["inserted"], true), 2);
+		expect(transcript.peekFinalizedBatch(80, 0)?.id).toBe(offered.id);
+		transcript.acknowledgeFinalizedBatch(offered.id);
+		expect(transcript.renderViewport(80, 10, frame)).toEqual(["tail", "", "inserted", "", "last"]);
+		append.finalize(["stable", "tail"]);
+		const retired = transcript.peekFlushBatch(80)!;
+		expect(retired.rows).toEqual(["tail", "", "inserted", ""]);
+		transcript.acknowledgeFinalizedBatch(retired.id);
+		expect(transcript.renderViewport(80, 10, frame)).toEqual(["last"]);
+		transcript.beginReplay();
+		expect(transcript.peekReplayBatch(80)?.rows).toEqual(["archived", "", "stable", "tail", "", "inserted", ""]);
+	});
+
+	it("preserves external live-tail reordering when inserting a post-tool block", () => {
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new Block(["archived"], true));
+		const committed = transcript.peekFlushBatch(80)!;
+		transcript.acknowledgeFinalizedBatch(committed.id);
+		const first = new Block(["first"], false);
+		const second = new Block(["second"], false);
+		transcript.addChild(first);
+		transcript.addChild(second);
+		transcript.children.splice(1, 2, second, first);
+		transcript.insertChildAt(new Block(["inserted"], true), 2);
+		expect(transcript.renderViewport(80, 10, frame)).toEqual(["second", "", "inserted", "", "first"]);
+		second.finalize(["second done"]);
+		first.finalize(["first done"]);
+		expect(transcript.peekFlushBatch(80)?.rows).toEqual(["second done", "", "inserted", "", "first done", ""]);
+	});
+
 	it("freezes a retracting publication and keeps rendering the block", () => {
 		const transcript = new TranscriptContainer();
 		const block = new AppendBlock(["one", "two"], ["one"]);

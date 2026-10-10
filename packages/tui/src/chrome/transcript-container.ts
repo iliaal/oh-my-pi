@@ -232,6 +232,18 @@ export class TranscriptContainer extends Container {
 		this.#entriesUnverified = true;
 	}
 
+	/** The caller must restrict insertion to the removable live tail. */
+	insertChildAt(component: Component, index: number): void {
+		this.addChild(component);
+		const from = this.children.length - 1;
+		if (index >= from) return;
+		const [moved] = this.children.splice(from, 1);
+		if (moved) this.children.splice(index, 0, moved);
+		const [entry] = this.#entries.splice(this.#entries.length - 1, 1);
+		if (entry) this.#entries.splice(index, 0, entry);
+		this.#entriesUnverified = false;
+	}
+
 	/** Removes a block only while none of its rows belong to immutable history. */
 	override removeChild(component: Component): void {
 		const index = this.#removableIndex(component);
