@@ -623,12 +623,48 @@ describe("TranscriptContainer", () => {
 		const batch = transcript.peekFinalizedBatch(80, 2);
 		expect(batch?.rows).toEqual(["settled snapshot", ""]);
 		expect(transcript.canRemoveBlock(settled)).toBe(false);
+		transcript.removeChild(settled);
+		expect(transcript.peekFinalizedBatch(80, 2)?.rows).toEqual(["settled snapshot", ""]);
 
 		// Committed: immutable history; removal must be refused outright.
 		transcript.acknowledgeFinalizedBatch(batch!.id);
 		expect(transcript.canRemoveBlock(settled)).toBe(false);
 		transcript.removeChild(settled);
 		expect(transcript.blockStates()).toEqual(["committed", "active"]);
+	});
+
+	it("removes live blocks behind settled and committed history without changing retirement order", () => {
+		const transcript = new TranscriptContainer();
+		const committed = new Block(["committed"], true);
+		transcript.addChild(committed);
+		const commit = transcript.peekFinalizedBatch(80, 0)!;
+		transcript.acknowledgeFinalizedBatch(commit.id);
+		const settled = new Block(["settled"], true);
+		const live = [1, 2, 3, 4, 5].map(n => new Block([`live ${n}`], false));
+		transcript.addChild(settled);
+		for (const block of live) transcript.addChild(block);
+		expect(transcript.peekFinalizedBatch(80, 20)).toBeUndefined();
+		transcript.removeChild(live[0]!);
+		transcript.removeChild(live[4]!);
+		expect(transcript.renderViewport(80, 20, frame)).toEqual(["settled", "", "live 2", "", "live 3", "", "live 4"]);
+		expect(transcript.blockStates()).toEqual(["committed", "settled", "active", "active", "active"]);
+		expect(transcript.peekFinalizedBatch(80, 5)?.rows).toEqual(["settled", ""]);
+	});
+
+	it("retains an append-only block while stable rows are offered and after they are emitted", () => {
+		const transcript = new TranscriptContainer();
+		const block = new AppendBlock(["one", "two"], ["one"]);
+		transcript.addChild(block);
+		const append = transcript.peekFinalizedBatch(80, 0)!;
+		expect(append.rows).toEqual(["one"]);
+		transcript.removeChild(block);
+		expect(transcript.children).toEqual([block]);
+		expect(transcript.peekFinalizedBatch(80, 0)?.id).toBe(append.id);
+		transcript.acknowledgeFinalizedBatch(append.id);
+		transcript.removeChild(block);
+		expect(transcript.renderViewport(80, 10, frame)).toEqual(["two"]);
+		block.finalize(["one", "two"]);
+		expect(transcript.peekFinalizedBatch(80, 0)?.rows).toEqual(["two", ""]);
 	});
 
 	it("replays committed history without rewinding lifecycle state", () => {
