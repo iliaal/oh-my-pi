@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Reduced startup memory usage in standalone binaries ([#15298](https://github.com/can1357/oh-my-pi/pull/15298) by [@iliaal](https://github.com/iliaal))
 - Compacted Read directory listings while retaining file sizes and relative modification times ([#9062](https://github.com/can1357/oh-my-pi/pull/9062) by [@MikeeI](https://github.com/MikeeI)).
 
 ## [18.8.9] - 2026-10-10
