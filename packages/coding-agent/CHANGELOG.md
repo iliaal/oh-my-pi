@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `taskFile` to dispatch subagents with verbatim prompts from local UTF-8 files up to 4 MiB, with the source path and SHA-256 recorded for auditing.
+
 ### Changed
 
 - Reduced interactive startup memory usage by initializing syntax highlighting only when needed ([#15299](https://github.com/can1357/oh-my-pi/pull/15299) by [@iliaal](https://github.com/iliaal))
