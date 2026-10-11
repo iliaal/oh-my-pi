@@ -2,9 +2,22 @@
 
 ## [Unreleased]
 
-### Changed
+## [18.9.2] - 2026-10-11
 
-- Reduced transcript bookkeeping when assistant text appears between tool results in long sessions ([#14344](https://github.com/can1357/oh-my-pi/pull/14344) by [@F0Rextasy](https://github.com/F0Rextasy))
+### Added
+
+- Added native TSP rendering support for Tern terminal sessions running inside tmux, with automatic session detection and safe title-setting behavior.
+
+### Fixed
+
+- Improved responsiveness when inserting assistant messages after tool calls in long transcripts.
+
+## [18.9.1] - 2026-10-11
+
+### Fixed
+
+- Fixed inline charts and images leaving overlapping copies over text when moved, resized, replaced, or hidden, while preserving images in scrollback.
+
 ## [18.9.0] - 2026-10-11
 
 ### Added

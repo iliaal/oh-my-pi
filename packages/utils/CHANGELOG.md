@@ -2,9 +2,16 @@
 
 ## [Unreleased]
 
+## [18.9.2] - 2026-10-11
+
 ### Changed
 
-- Reduced streaming JSON parsing overhead for short escaped strings ([#14297](https://github.com/can1357/oh-my-pi/pull/14297) by [@abilliontokens](https://github.com/abilliontokens), [#15273](https://github.com/can1357/oh-my-pi/pull/15273) by [@iliaal](https://github.com/iliaal)).
+- Improved streaming JSON parsing performance for tool arguments containing many string values.
+
+### Fixed
+
+- Fixed parsing of long strings that contain closing delimiters other than double or single quotes.
+
 ## [18.9.0] - 2026-10-11
 
 ### Breaking Changes

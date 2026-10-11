@@ -148,7 +148,29 @@ interface AssembleOptions {
 	 *   the system-prompt workspace tree). See {@link makeAgeFormatter}.
 	 */
 	ageMode: "relative" | "absolute";
+	/** Whether metadata columns use compact or aligned separators. */
 	compactMetadata: boolean;
+}
+
+function formatLines(lines: readonly RenderedLine[], compactMetadata: boolean): string {
+	if (compactMetadata) {
+		return lines
+			.map(line => {
+				if (!line.age) return line.label;
+				const sizeColumn = line.size ? ` ${line.size}` : "";
+				return `${line.label}${sizeColumn} ${line.age}`;
+			})
+			.join("\n");
+	}
+
+	const maxLabelLength = lines.reduce((max, line) => Math.max(max, line.label.length), 0);
+	return lines
+		.map(line => {
+			if (!line.age) return line.label;
+			const sizeColumn = (line.size ?? "").padEnd(8);
+			return `${line.label.padEnd(maxLabelLength + 2)}${sizeColumn}  ${line.age.padEnd(4)}`.trimEnd();
+		})
+		.join("\n");
 }
 
 function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: AssembleOptions): DirectoryTree {
@@ -306,27 +328,6 @@ function applyLineCap(
 		isRoot: false,
 	});
 	return { lines: kept, elidedCount: removable.length };
-}
-
-function formatLines(lines: readonly RenderedLine[], compactMetadata: boolean): string {
-	if (compactMetadata) {
-		return lines
-			.map(line => {
-				if (!line.age) return line.label;
-				const sizeColumn = line.size ? ` ${line.size}` : "";
-				return `${line.label}${sizeColumn} ${line.age}`;
-			})
-			.join("\n");
-	}
-
-	const maxLabelLength = lines.reduce((max, line) => Math.max(max, line.label.length), 0);
-	return lines
-		.map(line => {
-			if (!line.age) return line.label;
-			const sizeColumn = (line.size ?? "").padEnd(8);
-			return `${line.label.padEnd(maxLabelLength + 2)}${sizeColumn}  ${line.age.padEnd(4)}`.trimEnd();
-		})
-		.join("\n");
 }
 
 function emptyTree(rootPath: string): DirectoryTree {

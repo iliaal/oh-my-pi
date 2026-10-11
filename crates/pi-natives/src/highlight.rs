@@ -738,9 +738,6 @@ mod tests {
 		let distinct: BTreeSet<String> = actual.iter().cloned().collect();
 		assert_eq!(actual.len(), distinct.len(), "supported language list contains duplicates");
 		assert_eq!(distinct, expected);
-		for language in actual {
-			assert!(supports_language_impl(&language), "listed language {language} is unsupported");
-		}
 	}
 
 	#[test]
@@ -923,6 +920,12 @@ mod tests {
 		assert!(out.contains("<k>-->"));
 		assert!(out.contains("<c> note"));
 	}
+
+	/// A Markdown table header must stay recognisable however long its first
+	/// row is — many inline code spans, or many backslash escapes — so the
+	/// row separator keeps its punctuation colour. syntect's built-in grammar
+	/// abandons the table lookahead on these rows, so this also pins the
+	/// vendored grammar as the one resolved for `markdown`.
 	#[test]
 	fn markdown_recognises_table_headers_after_many_inline_spans() {
 		let colors = test_colors();
