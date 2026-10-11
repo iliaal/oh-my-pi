@@ -32,6 +32,14 @@ export const LBRACKET = 0x5b;
 export const RBRACKET = 0x5d;
 const U = 0x75;
 
+/**
+ * Minimum run length and remaining-input threshold for bulk-skipping in
+ * {@link JsonLexer.string} with two engine `indexOf` scans (nearest quote or
+ * backslash) instead of one `charCodeAt` per character. Below this the
+ * `indexOf` setup costs more than the per-char loop on quote-dense input;
+ * long string runs — the multi-KB tool-argument payloads that dominate
+ * streaming re-parses — scan several times faster above it.
+ */
 const STRING_BULK_SCAN_MIN = 32;
 
 /** Valid chars after `\` in a strict JSON escape: `" \ / b f n r t u`. */
@@ -221,8 +229,11 @@ export class JsonLexer {
 		// commas/colons or sibling members.
 		const lenient = quote === SQUOTE || this.mode === "streaming";
 		const quoteChar = String.fromCharCode(quote);
-		// Cache each next delimiter so escape-dense strings do not repeatedly
-		// search for a distant closing quote and turn the scan quadratic.
+		// Next quote / backslash at or after the cursor, cached across iterations
+		// and re-searched only once the cursor passes them, so every character is
+		// scanned at most once per kind and the bulk path stays linear even on
+		// escape-dense input (re-searching the far closing quote after each
+		// escape would be quadratic). `n` means "none before end of input".
 		let nextQuote = quoteChar.charCodeAt(0) === quote ? -1 : n;
 		let nextBackslash = -1;
 		while (i < n) {

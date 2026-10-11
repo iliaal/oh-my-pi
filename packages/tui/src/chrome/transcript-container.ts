@@ -244,11 +244,13 @@ export class TranscriptContainer extends Container {
 		this.#entriesUnverified = false;
 	}
 
-	/** Removes a block only while none of its rows belong to immutable history. */
+	/** Removes `component` if {@link canRemoveBlock} allows it; otherwise does nothing. */
 	override removeChild(component: Component): void {
 		const index = this.#removableIndex(component);
 		if (index < 0) return;
-		// This container renders through entries, not Container's render cache.
+		// #removableIndex synced entries, which now mirror children index for
+		// index. This class renders through its own entries, never Container's
+		// memoized render, so splicing children directly is the whole removal.
 		this.children.splice(index, 1);
 		this.#entries.splice(index, 1);
 		this.#frontier = Math.min(this.#frontier, this.#entries.length);
@@ -308,8 +310,14 @@ export class TranscriptContainer extends Container {
 		return this.#removableIndex(component) >= 0;
 	}
 
+	/**
+	 * Syncs entries, then returns `component`'s index if it can be discarded
+	 * without leaving tape history (not committed, not emitted, not in an
+	 * offered batch), else -1.
+	 */
 	#removableIndex(component: Component): number {
 		this.#syncEntries();
+		// Removable blocks are transient ones near the live tail, so search from there.
 		const index = this.#entries.findLastIndex(entry => entry.component === component);
 		if (index < 0) return -1;
 		const entry = this.#entries[index]!;
@@ -1205,6 +1213,14 @@ export class TranscriptContainer extends Container {
 				continue;
 			}
 			this.#setAllocation(candidate.entry.component, 1, frame);
+			const emergency = (
+				candidate.entry.component as Component & FinalizableBlock
+			).renderTranscriptBlockEmergencyRow?.(width);
+			if (emergency !== undefined) {
+				output.push(emergency);
+				owners.push(candidate.entry.component);
+				continue;
+			}
 			const rendered = this.#renderEntry(candidate.entry, width).slice(
 				this.#projectedEmittedRowCount(candidate.entry, candidate.index, width),
 			);
