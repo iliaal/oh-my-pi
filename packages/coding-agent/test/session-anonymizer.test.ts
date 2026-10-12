@@ -23,6 +23,7 @@ describe("SessionAnonymizer", () => {
 				id: "01a0c9ac-8c2d",
 				timestamp: "2026-09-22T15:12:03.629Z",
 				cwd: "/home/alice/acme",
+				taskPromptCacheKey: "customer-acme:reviewer",
 			},
 			{
 				type: "message",
@@ -128,6 +129,7 @@ describe("SessionAnonymizer", () => {
 		expect(at(usageEntry, "errorMessage")).toMatch(/^400 \[redacted #\d+: \d+ chars, 1 line\]$/);
 		expect(at(ttsr, "injectedRules")).toEqual([expect.stringMatching(/^PLACEHOLDER_\d+$/)]);
 		expect(header).toMatchObject({ type: "session", id: "01a0c9ac-8c2d", timestamp: "2026-09-22T15:12:03.629Z" });
+		expect(at(header, "taskPromptCacheKey")).toMatch(/^\[redacted #\d+: 22 chars, 1 line\]$/);
 		const cwd = String(at(header, "cwd"));
 		expect(cwd).toMatch(/^\/home\/seg\d+\/seg\d+$/);
 
@@ -162,17 +164,14 @@ describe("SessionAnonymizer", () => {
 		expect(at(toolResult, "message", "details")).toEqual({ matchCount: 1, searchPath: cwd });
 	});
 
-	test("preserves suppressed Bash timing and delivered async guidance flags", () => {
+	test("preserves the suppressed Bash timing flag", () => {
 		const anonymizer = new SessionAnonymizer();
-		const results = [
-			{ toolName: "bash", details: { wallTimeNoticeEmitted: false } },
-			{ toolName: "task", details: { async: { contractDelivered: true } } },
-		].map(result => anonymizer.entry({ type: "message", message: { role: "toolResult", ...result } }));
+		const result = anonymizer.entry({
+			type: "message",
+			message: { role: "toolResult", toolName: "bash", details: { wallTimeNoticeEmitted: false } },
+		});
 
-		expect(results.map(result => at(result, "message", "details"))).toEqual([
-			{ wallTimeNoticeEmitted: false },
-			{ async: { contractDelivered: true } },
-		]);
+		expect(at(result, "message", "details")).toEqual({ wallTimeNoticeEmitted: false });
 	});
 
 	test("rewrites shell commands keeping programs, flags, and operators", () => {
@@ -435,7 +434,6 @@ describe("SessionAnonymizer", () => {
 						status: "customer-acme",
 						jobId: "account_12345",
 						wallTimeNoticeEmitted: "customer-acme",
-						async: { contractDelivered: "customer-acme" },
 						results: [{ structuredOutput: { data: { status: "customer-acme" } } }],
 						progress: [{ status: "completed", tokens: 12 }],
 					},

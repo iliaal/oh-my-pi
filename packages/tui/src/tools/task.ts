@@ -2526,8 +2526,8 @@ export interface TaskToolDetails {
 		state: "running" | "completed" | "failed";
 		jobId: string;
 		type: "task";
-		/** This result originally carried the async-task contract. */
-		contractDelivered?: true;
+		/** Producer-owned UTF-16 range in content[0], bound to its complete original text by SHA-256. */
+		guidance?: { start: number; end: number; textHash: string };
 	};
 }
 

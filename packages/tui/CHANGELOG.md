@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added optional generated-guidance location metadata to `TaskToolDetails` so hosts can deduplicate model context while preserving stored task output ([#15477](https://github.com/can1357/oh-my-pi/pull/15477) by [@iliaal](https://github.com/iliaal))
+
 ## [18.10.1] - 2026-10-12
 
 ### Added

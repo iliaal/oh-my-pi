@@ -30,7 +30,6 @@ import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
-import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
@@ -39,6 +38,7 @@ import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { isIrcEnabled } from "../irc/messaging";
+import { markTaskAsyncGuidance, renderTaskAsyncContract } from "./async-guidance";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
@@ -1128,20 +1128,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncOutputPaths: string[] | undefined;
 		let syncProjectAgentsDir: string | null = null;
-		const asyncContract = prompt
-			.render(taskAsyncContractTemplate, { ircEnabled, waitTool: hasWaitTool(this.session) })
-			.trim();
-		// Context rewrites can remove the text while retaining its details.
-		const contractInContext =
-			this.session.sessionManager
-				?.buildSessionContext?.({ resolveFrameData: undefined })
-				.messages.some(
-					message =>
-						message.role === "toolResult" &&
-						message.toolName === "task" &&
-						(message.details as TaskToolDetails | undefined)?.async?.contractDelivered === true &&
-						message.content.some(part => part.type === "text" && part.text.includes(asyncContract)),
-				) ?? false;
 		const buildAsyncDetails = (): TaskToolDetails => ({
 			projectAgentsDir: syncProjectAgentsDir,
 			results: [...syncResults],
@@ -1153,7 +1139,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				state: settledCount < asyncSpawns.length ? "running" : failedCount > 0 ? "failed" : "completed",
 				jobId: primaryJobId,
 				type: "task",
-				contractDelivered: contractInContext ? undefined : true,
 			},
 		});
 
@@ -1205,7 +1190,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			failedSchedules.length > 0
 				? ` Failed to schedule ${failedSchedules.length} spawn${failedSchedules.length === 1 ? "" : "s"}: ${failedSchedules.join("; ")}.`
 				: "";
-		const guidance = contractInContext ? "" : asyncContract;
+		const guidance = renderTaskAsyncContract(ircEnabled, hasWaitTool(this.session));
 		const renderSpawnFeedback = (mixed: boolean): string =>
 			prompt
 				.render(taskSpawnFeedbackTemplate, {
@@ -1222,6 +1207,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					guidance,
 				})
 				.trim();
+		const withGuidance = (result: AgentToolResult<TaskToolDetails>): AgentToolResult<TaskToolDetails> => {
+			const part = result.content[0];
+			const final = withAdvisory(result);
+			if (!guidance || started.length === 0 || part?.type !== "text") return final;
+			return markTaskAsyncGuidance(final, part.text.length - guidance.length, part.text.length);
+		};
 
 		if (syncSpawns.length === 0) {
 			if (spawns.length === 1) {
@@ -1230,7 +1221,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 					details: buildAsyncDetails(),
 				});
-				return withAdvisory({
+				return withGuidance({
 					content: [
 						{
 							type: "text",
@@ -1244,7 +1235,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
 				details: buildAsyncDetails(),
 			});
-			return withAdvisory({
+			return withGuidance({
 				content: [
 					{
 						type: "text",
@@ -1319,7 +1310,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const text = [merged.contentParts.join("\n\n"), spawnedSummary]
 			.filter(section => section.trim().length > 0)
 			.join("\n\n");
-		return withAdvisory({
+		return withGuidance({
 			content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
 			...(merged.isError ? { isError: true } : {}),
 			details: buildAsyncDetails(),
