@@ -6,6 +6,15 @@
 
 - Added `taskFile` to dispatch subagents with verbatim prompts from local UTF-8 files up to 4 MiB, with the source path and SHA-256 recorded for auditing.
 
+### Changed
+
+- Reduced tool-result tokens by omitting subsecond bash timing, redundant task size metadata, and async guidance already visible in context ([#15265](https://github.com/can1357/oh-my-pi/issues/15265), [#15284](https://github.com/can1357/oh-my-pi/pull/15284) by [@YueyuHoshizora](https://github.com/YueyuHoshizora)).
+- Sibling subagents share prompt-cache affinity while retaining separate conversations ([#15285](https://github.com/can1357/oh-my-pi/pull/15285) by [@YueyuHoshizora](https://github.com/YueyuHoshizora)).
+
+### Fixed
+
+- WSL host discovery and file opening keep the interface responsive while resolving Windows paths, with a timeout for stalled path conversion ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+
 ## [18.10.1] - 2026-10-12
 
 ### Added
