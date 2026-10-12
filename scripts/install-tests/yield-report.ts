@@ -54,7 +54,15 @@ const server = Bun.serve({
 });
 
 try {
-	await Promise.all([cwd, agentDir, path.join(work, "home")].map(dir => fs.mkdir(dir, { recursive: true })));
+	await Promise.all(
+		[
+			cwd,
+			agentDir,
+			...["config", "xdg-config", "xdg-data/omp", "xdg-state/omp", "xdg-cache/omp", "session-owners"].map(dir =>
+				path.join(work, dir),
+			),
+		].map(dir => fs.mkdir(dir, { recursive: true })),
+	);
 	await Bun.write(
 		path.join(cwd, ".omp/agents/report.md"),
 		"---\nname: report\ndescription: Installed yield report fixture\nmodel: fixture/report\nblocking: true\ntools: []\n---\nReturn the review report.\n",
@@ -138,10 +146,16 @@ export default function (api) {
 			cwd,
 			env: {
 				PATH: process.env.PATH,
-				HOME: path.join(work, "home"),
-				XDG_DATA_HOME: path.join(work, "xdg"),
+				HOME: os.homedir(),
+				PI_CONFIG_DIR: path.relative(os.homedir(), path.join(work, "config")),
 				PI_CODING_AGENT_DIR: agentDir,
+				PI_TEST_SESSION_OWNERS_DIR: path.join(work, "session-owners"),
+				XDG_CONFIG_HOME: path.join(work, "xdg-config"),
+				XDG_DATA_HOME: path.join(work, "xdg-data"),
+				XDG_STATE_HOME: path.join(work, "xdg-state"),
+				XDG_CACHE_HOME: path.join(work, "xdg-cache"),
 				TMPDIR: work,
+				OTEL_SDK_DISABLED: "true",
 			},
 			stdin: "ignore",
 			stdout: "pipe",
