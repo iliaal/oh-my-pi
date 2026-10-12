@@ -137,6 +137,7 @@ describe("task sibling prompt-cache routing", () => {
 					taskPromptCacheKey: parentTaskKey,
 					sessionManager: SessionManager.inMemory(directory.path()),
 					settings: Settings.isolated({
+						"task.structured": true,
 						"async.enabled": false,
 						"marketplace.autoUpdate": "off",
 						"compaction.enabled": false,
