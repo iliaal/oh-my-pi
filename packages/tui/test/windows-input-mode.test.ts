@@ -178,7 +178,6 @@ describe("ProcessTerminal win32-input-mode fallback", () => {
 		harness.tui.addChild(recorder);
 		harness.tui.setFocus(recorder);
 		await harness.settle();
-		harness.writes.length = 0;
 
 		await harness.feed("\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c");
 		const out = harness.writes.join("");

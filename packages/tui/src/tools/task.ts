@@ -2526,8 +2526,6 @@ export interface TaskToolDetails {
 		state: "running" | "completed" | "failed";
 		jobId: string;
 		type: "task";
-		/** Producer-owned UTF-16 range in content[0], bound to its complete original text by SHA-256. */
-		guidance?: { start: number; end: number; textHash: string };
 	};
 }
 

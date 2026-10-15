@@ -10,8 +10,9 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { isRecord, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
+import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
 	denyError,
 	requestApproval,
@@ -25,24 +26,6 @@ import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-in
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
-
-function withoutTaskAsyncGuidance<TDetails, TParameters extends TSchema>(
-	toolName: string,
-	result: AgentToolResult<TDetails, TParameters>,
-): AgentToolResult<TDetails, TParameters> {
-	if (toolName !== "task") return result;
-	const details = result.details;
-	if (
-		!isRecord(details) ||
-		!isRecord(details.async) ||
-		details.async.type !== "task" ||
-		!Object.hasOwn(details.async, "guidance")
-	)
-		return result;
-	// Custom tools and result handlers cannot retain a built-in producer's guidance locator.
-	const { guidance: _guidance, ...async } = details.async;
-	return { ...result, details: { ...details, async } as TDetails };
-}
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -79,7 +62,13 @@ function renderOptionsWithTheme<T extends object>(options: T, theme: Theme): T &
  */
 export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	declare name: string;
-	declare description: string;
+	get description(): string {
+		const description = this.registeredTool.definition.description;
+		const guidance = this.runner.getNativeDelegationGuidance(this.name);
+		return guidance
+			? prompt.render(nativeDelegationTemplate, { description, name: this.name, guidance })
+			: description;
+	}
 	declare parameters: any;
 	declare label: string;
 	declare strict: boolean;
@@ -131,7 +120,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		// call, so a bare `ctx.invokeTool(params)` keeps the caller's `toolCall`/provider metadata
 		// (write/edit LSP batching, computer safety acknowledgement), stops when the outer call is
 		// aborted, and still streams native progress.
-		const result = await this.registeredTool.definition.execute(
+		return this.registeredTool.definition.execute(
 			toolCallId,
 			params,
 			signal,
@@ -143,7 +132,6 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 				onUpdate,
 			}),
 		);
-		return withoutTaskAsyncGuidance(this.name, result);
 	}
 }
 
@@ -514,12 +502,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// `coerceToolResult` in agent-loop), so replacement failure content reaches
 				// the model while the call remains an error — the original exception text is
 				// no longer forced through, which previously discarded the replacement.
-				return withoutTaskAsyncGuidance(this.name, {
+				return {
 					content: modifiedContent,
 					details: modifiedDetails,
 					providerMetadata: result.providerMetadata,
 					...(effectiveError ? { isError: true } : {}),
-				});
+				};
 			}
 		}
 
