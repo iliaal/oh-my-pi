@@ -2709,11 +2709,6 @@ export interface NodeSpan {
 /** Decode notebook JSON into the editable cell-marker text. */
 export declare function notebookToEditableText(json: string, displayPath: string): string
 
-export interface ParseCacheMaintenance {
-  evicted: number
-  nextCheckMs: number
-}
-
 /** Parsed Kitty keyboard protocol sequence result for a Kitty input sequence. */
 export interface ParsedKittyResult {
   /** Primary codepoint associated with the key. */
@@ -2955,15 +2950,6 @@ export declare function readImageFromClipboard(): Promise<ClipboardImage | undef
  * Returns an error if clipboard access fails.
  */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
-
-/**
- * Release structural parse trees unused for at least one minute.
- *
- * Runs deallocation off the JavaScript thread. On glibc, also return freed
- * allocator pages to the OS after eviction. Live tree clones remain valid.
- * Calls share a process-wide sweep deadline; retry after `nextCheckMs`.
- */
-export declare function reclaimIdleParseCache(): Promise<ParseCacheMaintenance>
 
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or
@@ -3864,8 +3850,8 @@ export declare function visibleWidth(text: string, tabWidth: number): number
  * [`enclosing_block_boundaries`], [`block_range_at`] and [`node_chain_at`]
  * are synchronous and parse on the JS thread when their source is not
  * cached; awaiting this first makes that parse a cache hit. Resolves without
- * parsing when the language is unrecognized or the source is too large for
- * the cache to keep.
+ * parsing when the language is unrecognized or the source is over 2 MiB,
+ * where a typical tree would not fit the cache's memory budget.
  */
 export declare function warmBlockParse(options: BlockParseOptions): Promise<undefined>
 
