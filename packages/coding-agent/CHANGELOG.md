@@ -6,6 +6,11 @@
 
 - Added `taskFile` to dispatch subagents with verbatim prompts from local UTF-8 files up to 4 MiB, with the source path and SHA-256 recorded for auditing.
 
+### Changed
+
+- Reduced memory used by bundled model catalog data in standalone and npm installs ([#15876](https://github.com/can1357/oh-my-pi/pull/15876) by [@iliaal](https://github.com/iliaal)).
+- Reduced status-line refresh overhead while subagents have long conversations ([#15874](https://github.com/can1357/oh-my-pi/pull/15874) by [@iliaal](https://github.com/iliaal)).
+
 ### Fixed
 
 - WSL host discovery and file opening keep the interface responsive while resolving Windows paths, with a timeout for stalled path conversion ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus)).

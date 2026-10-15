@@ -1,4 +1,5 @@
 import * as childProcess from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
@@ -734,6 +735,33 @@ function installNativeTokioRuntime(bindings) {
 	}
 }
 
+let parseCacheMaintenanceStarted = false;
+
+function startParseCacheMaintenance(bindings) {
+	const reclaim = bindings.reclaimIdleParseCache;
+	if (parseCacheMaintenanceStarted || typeof reclaim !== "function") return;
+	parseCacheMaintenanceStarted = true;
+	const failures = channel("omp.native.parse-cache-maintenance");
+	const schedule = (delay = 30_000) => {
+		const timer = setTimeout(async () => {
+			let nextCheckMs = 30_000;
+			try {
+				const result = await reclaim();
+				if (Number.isFinite(result?.nextCheckMs)) {
+					nextCheckMs = Math.min(30_000, Math.max(1, result.nextCheckMs));
+				}
+			} catch (err) {
+				failures.publish(err);
+				startupMarker(`native:parseCache:reclaimFailed:${err instanceof Error ? err.message : String(err)}`);
+			} finally {
+				schedule(nextCheckMs);
+			}
+		}, delay);
+		timer.unref();
+	};
+	schedule();
+}
+
 /**
  * Point the addon at `<nativesDir>/grammars`, where the agent downloads the
  * tree-sitter grammars that load as WebAssembly on demand (pi-utils
@@ -880,6 +908,7 @@ export function loadNative() {
 			validateLoadedBindings(ctx, bindings, candidate);
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
+			startParseCacheMaintenance(bindings);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
 	        cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			startupMarker("native:loadNative:done");
