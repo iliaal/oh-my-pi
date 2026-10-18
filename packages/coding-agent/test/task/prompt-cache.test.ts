@@ -221,7 +221,7 @@ describe("task sibling prompt-cache routing", () => {
 				for (const name of ["SiblingA", "SiblingB"]) {
 					const taskFile = directory.join(`${name}.md`);
 					await Bun.write(taskFile, `Review ${name}.`);
-					const result = await tool.execute(name, { name, taskFile, model: `${provider}/${modelId}` });
+					const result = await tool.execute(name, { name, taskFile });
 					expect(result.isError, JSON.stringify(result)).not.toBe(true);
 					expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 				}

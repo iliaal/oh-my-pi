@@ -16,6 +16,7 @@ Shared edits need one integration owner{{#if ircEnabled}}; siblings coordinate v
 Provide exactly one of `task` or `taskFile` per spawn. `taskFile`: absolute path to a regular UTF-8 file, at most 4 MiB; symlinks to regular files are accepted. The file is read at dispatch and becomes the task text, with outer whitespace trimmed. Prefer `taskFile` for any generated prompt file larger than a few KB that must be passed verbatim.
 `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{{#if structured}} `outputSchema` overrides agent/session schemas.{{/if}}
 `solutionSpace`: describe how open-ended the child's problem is: whether the fix or design is given, or which causes or designs remain open. Volume of work does not widen it; NEVER mention sibling agents or coordination. (`one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`; `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`)
+{{#if seanceGuidance}}{{seanceGuidance}}{{/if}}
 {{#if evalToolsEnabled}}`tools`: eval-defined, run in your kernel.
 {{/if}}{{#if effortEnabled}}`effort`: `"lo"`|`"med"`|`"hi"` by how open-ended the problem is.
 {{/if}}{{#if structured}}`schemaMode`: default permissive warns after retries; strict fails.
