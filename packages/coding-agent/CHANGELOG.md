@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Reduced UI work when subagents start, stop, or restore together ([#16642](https://github.com/can1357/oh-my-pi/pull/16642) by [@Komzpa](https://github.com/Komzpa)).
+- Avoided redundant redraws for unchanged background subagent progress while keeping elapsed tool previews current ([#16647](https://github.com/can1357/oh-my-pi/pull/16647) by [@Komzpa](https://github.com/Komzpa)).
 - WSL host discovery and file opening keep the interface responsive while resolving Windows paths, with a timeout for stalled path conversion ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
 ## [18.12.6] - 2026-10-21
 
