@@ -4,12 +4,16 @@
 
 ### Added
 
-- Added `taskFile` to dispatch subagents with verbatim prompts from local UTF-8 files up to 4 MiB, with the source path and SHA-256 recorded for auditing.
+- Added `taskFile` to dispatch subagent instructions from an absolute UTF-8 file, preserving interior whitespace and recording the file path and SHA-256 ([#17133](https://github.com/can1357/oh-my-pi/pull/17133) by [@iliaal](https://github.com/iliaal)).
+
+### Changed
+
+- Reduced redraws during background subagent progress while keeping elapsed previews and native checklists current ([#17131](https://github.com/can1357/oh-my-pi/pull/17131) by [@iliaal](https://github.com/iliaal), based on [#16647](https://github.com/can1357/oh-my-pi/pull/16647) by [@Komzpa](https://github.com/Komzpa)).
 
 ### Fixed
 
 - Reduced UI work when subagents start, stop, or restore together ([#16642](https://github.com/can1357/oh-my-pi/pull/16642) by [@Komzpa](https://github.com/Komzpa)).
-- Avoided redundant redraws for unchanged background subagent progress while keeping elapsed tool previews current ([#16647](https://github.com/can1357/oh-my-pi/pull/16647) by [@Komzpa](https://github.com/Komzpa)).
+- Fixed cached approvals offering a folder grant that would not cover every target in the call ([#17133](https://github.com/can1357/oh-my-pi/pull/17133) by [@iliaal](https://github.com/iliaal)).
 - WSL host discovery and file opening keep the interface responsive while resolving Windows paths, with a timeout for stalled path conversion ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
 ## [18.12.6] - 2026-10-21
 
