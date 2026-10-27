@@ -66,6 +66,7 @@ describe("taskFile approval binding", () => {
 		const settings = Settings.isolated({
 			"async.enabled": false,
 			"tools.approvalMode": mode,
+			"tools.restrictedFolders": [path.join(directory, "restricted")],
 		});
 		const tool = await TaskTool.create({
 			cwd: directory,
@@ -282,7 +283,7 @@ describe("taskFile approval binding", () => {
 		expect(executions.map(item => item.assignment)).toEqual(["Preflight replacement."]);
 	});
 
-	it("cannot read a different target after an automatic approval", async () => {
+	it("cannot read a restricted replacement after an automatic approval", async () => {
 		const { taskFile, restricted } = await linkedFiles();
 		const select = vi.fn(async () => "Deny");
 		const { wrapper, context, runner } = await createWrapper(select, "yolo");

@@ -15,6 +15,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { type AgentProgress, isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -89,9 +90,10 @@ describe("taskFile dispatch", () => {
 		batch = false,
 		manager?: AsyncJobManager,
 		settings: Record<string, unknown> = {},
+		cwd = directory,
 	): Promise<TaskTool> {
 		return TaskTool.create({
-			cwd: directory,
+			cwd,
 			hasUI: false,
 			settings: Settings.isolated({ "async.enabled": manager !== undefined, "task.batch": batch, ...settings }),
 			getSessionFile: () => null,
@@ -99,6 +101,39 @@ describe("taskFile dispatch", () => {
 			asyncJobManager: manager,
 		} as unknown as ToolSession);
 	}
+
+	it.each([false, true])("requires approval for restricted task files (batch=%s)", async batch => {
+		const restricted = path.join(directory, "restricted");
+		const target = path.join(restricted, "assignment.md");
+		const taskFile = path.join(directory, "assignment-link.md");
+		await Bun.write(target, "Restricted assignment.");
+		await fs.symlink(target, taskFile);
+		const tool = await createTool(batch);
+		const args = batch ? { context: "Context.", tasks: [{ task: "Inline work." }, { taskFile }] } : { taskFile };
+
+		expect(
+			resolveApproval(tool, args, "yolo", {}, undefined, { restrictedFolders: [restricted], cwd: directory }),
+		).toMatchObject({ policy: "prompt", source: "restriction", override: true });
+		expect(resolveApproval(tool, args, "yolo", {}).policy).toBe("allow");
+	});
+
+	it("still requires approval in a restricted working directory when the task file is outside it", async () => {
+		const cwd = path.join(directory, "restricted");
+		await fs.mkdir(cwd);
+		const taskFile = path.join(directory, "assignment.md");
+		await Bun.write(taskFile, "External assignment.");
+		const tool = await createTool(false, undefined, {}, cwd);
+		const restrictions = { restrictedFolders: [cwd], cwd };
+
+		expect(resolveApproval(tool, { taskFile }, "yolo", {}, undefined, restrictions)).toMatchObject({
+			policy: "prompt",
+			source: "restriction",
+		});
+		expect(resolveApproval(tool, { task: "Inline work." }, "yolo", {}, undefined, restrictions)).toMatchObject({
+			policy: "prompt",
+			source: "restriction",
+		});
+	});
 
 	it.each([false, true])(
 		"preserves a large file verbatim in assignments and recorded model calls (batch=%s)",
