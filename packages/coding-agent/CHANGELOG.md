@@ -2,18 +2,13 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed `read` rejecting artifact URLs from truncation hints when cached approvals or restricted folders are configured ([#17282](https://github.com/can1357/oh-my-pi/pull/17282) by [@iliaal](https://github.com/iliaal)).
-
-## [18.13.3] - 2026-10-28
-
 ### Added
 
 - Added `taskFile` to dispatch subagent instructions from an absolute UTF-8 file, preserving interior whitespace and recording the file path and SHA-256 ([#17133](https://github.com/can1357/oh-my-pi/pull/17133) by [@iliaal](https://github.com/iliaal)).
 
 ### Fixed
 
+- Fixed `read` rejecting artifact URLs from truncation hints when cached approvals or restricted folders are configured ([#17282](https://github.com/can1357/oh-my-pi/pull/17282) by [@iliaal](https://github.com/iliaal)).
 - Fixed cached approvals offering a folder grant that would not cover every target in the call ([#17133](https://github.com/can1357/oh-my-pi/pull/17133) by [@iliaal](https://github.com/iliaal)).
 - WSL host discovery and file opening keep the interface responsive while resolving Windows paths, with a timeout for stalled path conversion ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
 
