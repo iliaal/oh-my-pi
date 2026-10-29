@@ -230,17 +230,20 @@ describe("grant choices in the prompt", () => {
 		expect(resolveApproval(tool, {}, "always-ask-cached", {}, grants).policy).toBe("allow");
 	});
 
-	it("does not offer a folder grant when a file shares its directory with a recursive-search target", async () => {
-		const agentDir = freshAgentDir();
-		const cwd = path.join(agentDir, "work");
-		fs.mkdirSync(cwd);
-		const tool: AgentTool = {
-			...pathTool("search", "read", cwd),
-			approvalCacheTargets: () => [
-				approvalTargetKey(cwd, "task.md")!,
-				approvalTreeSearchKey(approvalDirectoryKey(cwd)),
-			],
-		};
+	it.each([
+		[
+			"a directory and a file in another directory",
+			(dir: string) => [approvalDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
+		],
+		[
+			"a file and a recursive search of its directory",
+			(dir: string) => [approvalTargetKey(dir, "a.md")!, approvalTreeSearchKey(approvalDirectoryKey(dir))],
+		],
+		["a file and an internal URL", (dir: string) => [approvalTargetKey(dir, "a.md")!, "local://a.md"]],
+	])("offers no directory grant for %s, since it would not cover every target", async (_, targets) => {
+		const dir = path.join(freshAgentDir(), "work");
+		fs.mkdirSync(dir);
+		const tool: AgentTool = { ...pathTool("read", "read", dir), approvalCacheTargets: () => targets(dir) };
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, tool, {}, { grants: true });
 		expect(prompts[0]!.grants?.map(grant => grant.scope)).toEqual(["target"]);
@@ -392,6 +395,8 @@ describe("always-ask-cached wrapper cycle", () => {
 				input: async () => undefined,
 				notify: () => {},
 				onTerminalInput: () => () => {},
+				rerenderMessage: () => {},
+				getLinkClicksAvailable: () => false,
 				setStatus: () => {},
 				setWorkingMessage: () => {},
 				setWidget: () => {},

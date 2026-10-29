@@ -15,7 +15,8 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { type AgentProgress, isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -98,9 +99,52 @@ describe("taskFile dispatch", () => {
 			settings: Settings.isolated({ "async.enabled": manager !== undefined, "task.batch": batch, ...settings }),
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
+			localProtocolOptions: { getArtifactsDir: () => path.join(directory, "artifacts") },
 			asyncJobManager: manager,
 		} as unknown as ToolSession);
 	}
+
+	it.each([false, true])("rejects taskFile while task.file is off (batch=%s)", async batch => {
+		const taskFile = path.join(directory, "disabled.md");
+		await Bun.write(taskFile, "File task that must not run.");
+		const tool = await createTool(batch, undefined, { "task.file": false });
+		const item = { name: "Disabled", taskFile };
+		const result = await tool.execute("disabled", batch ? { context: "Shared context.", tasks: [item] } : item);
+
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain("task.file");
+		expect(executions).toHaveLength(0);
+	});
+
+	it("does not reuse task file grants for a later mixed batch", async () => {
+		const taskFile = path.join(directory, "assignment.md");
+		await Bun.write(taskFile, "File task.");
+		const tool = await createTool(true);
+		const args = { context: "Shared context.", tasks: [{ task: "Inline work." }, { taskFile }] };
+		const grants = getApprovalGrants(path.join(directory, "agent"), "session");
+		recordApprovalGrant(tool, args, grants, "exec", { grant: "target", always: false });
+
+		expect(resolveApproval(tool, args, "always-ask-cached", {}, grants).policy).toBe("prompt");
+	});
+
+	it("resolves local URLs to their backing file for restrictions and dispatch", async () => {
+		const localRoot = path.join(directory, "artifacts", "local");
+		const taskFile = "local://nested/assignment.md";
+		const bytes = new TextEncoder().encode("Local task instructions.\n");
+		await Bun.write(path.join(localRoot, "nested", "assignment.md"), bytes);
+		const tool = await createTool();
+
+		expect(
+			resolveApproval(tool, { taskFile }, "yolo", {}, undefined, { restrictedFolders: [localRoot], cwd: directory }),
+		).toMatchObject({ policy: "prompt", source: "restriction" });
+		const result = await tool.execute("local-file", { name: "Local", taskFile });
+
+		expect(result.details?.results[0]).toMatchObject({
+			assignment: "Local task instructions.",
+			taskFile,
+			taskFileSha256: await sha256(bytes),
+		});
+	});
 
 	it.each([false, true])("requires approval for restricted task files (batch=%s)", async batch => {
 		const restricted = path.join(directory, "restricted");
@@ -360,6 +404,18 @@ describe("taskFile dispatch", () => {
 
 		expect(result.isError).not.toBe(true);
 		expect(result.details?.progress?.[0]?.assignment).toBe(source);
+	});
+
+	it("rejects blank file contents without dispatching a child", async () => {
+		const taskFile = path.join(directory, "blank.md");
+		await Bun.write(taskFile, " \n\t ");
+		const tool = await createTool();
+
+		const result = await tool.execute("blank-file", { name: "Blank", taskFile });
+
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toMatch(/non-empty/);
+		expect(executions).toHaveLength(0);
 	});
 
 	it("rejects malformed UTF-8 instead of dispatching replacement characters", async () => {

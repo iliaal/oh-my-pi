@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils";
-import { approvalCacheKeyForPath, approvalDirectoryKey } from "../tools/approval-cache";
+import { approvalCacheKeyForPath } from "../tools/approval-cache";
 import { toolApprovalState } from "../tools/approval-scope";
 
 interface TaskFileIdentity {
@@ -37,15 +37,30 @@ function captureTaskFile(taskFile: string): TaskFileSnapshot {
 	}
 }
 
-export function taskFileApprovalTargets(owner: object, cwd: string, taskFiles: string[]): string[] | undefined {
+export function taskFileRestrictionPaths(
+	owner: object,
+	taskFiles: string[],
+	resolvePath: (taskFile: string) => string | undefined,
+): string[] | undefined {
 	const state = toolApprovalState<TaskFileApprovalState>(owner, () => {
-		const files = new Map([...new Set(taskFiles)].map(taskFile => [taskFile, captureTaskFile(taskFile)]));
-		const targets =
-			files.size > 0 ? [approvalDirectoryKey(cwd), ...[...files.values()].map(file => file.target)] : [];
+		const files = new Map(
+			[...new Set(taskFiles)].map(taskFile => {
+				const filePath = resolvePath(taskFile);
+				const snapshot =
+					filePath === undefined
+						? { path: taskFile, target: taskFile, error: "does not resolve to a local file" }
+						: captureTaskFile(filePath);
+				return [taskFile, snapshot];
+			}),
+		);
+		const targets = [...files.values()].map(file => file.target);
 		return { files, targets };
 	});
 	if (state) return state.targets.length > 0 ? state.targets : undefined;
-	return taskFiles.length > 0 ? [approvalDirectoryKey(cwd), ...taskFiles.map(approvalCacheKeyForPath)] : undefined;
+	return taskFiles.flatMap(taskFile => {
+		const filePath = resolvePath(taskFile);
+		return filePath === undefined ? [] : [approvalCacheKeyForPath(filePath)];
+	});
 }
 
 export function approvedTaskFile(owner: object, taskFile: string): TaskFileSnapshot | undefined {

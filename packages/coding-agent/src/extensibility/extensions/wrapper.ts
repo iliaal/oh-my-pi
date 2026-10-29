@@ -359,6 +359,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// The final input, after extension preflight, owns the invocation's file bindings.
 		resetToolApprovalScope();
 		this.tool.approvalCacheTargets?.(resolvedArgs);
+		this.tool.approvalRestrictionPaths?.(resolvedArgs);
 		const resolved = resolveApproval(
 			this.tool,
 			resolvedArgs,

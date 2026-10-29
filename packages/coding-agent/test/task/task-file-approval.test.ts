@@ -74,6 +74,7 @@ describe("taskFile approval binding", () => {
 			settings,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
+			localProtocolOptions: { getArtifactsDir: () => path.join(directory, "artifacts") },
 		} as unknown as ToolSession);
 		const sessionManager = SessionManager.inMemory(directory);
 		const modelRegistry = {} as ModelRegistry;
@@ -91,7 +92,7 @@ describe("taskFile approval binding", () => {
 				description: tool.description,
 				parameters: tool.parameters,
 				approval: tool.approval,
-				approvalCacheTargets: tool.approvalCacheTargets,
+				approvalRestrictionPaths: tool.approvalRestrictionPaths,
 				formatApprovalDetails: tool.formatApprovalDetails,
 				execute: tool.execute.bind(tool),
 			},
@@ -109,29 +110,34 @@ describe("taskFile approval binding", () => {
 		return { wrapper, context, runner };
 	}
 
-	async function linkedFiles() {
+	async function linkedFiles(local = false) {
 		const safe = path.join(directory, "safe.md");
 		const restricted = path.join(directory, "restricted", "task.md");
-		const taskFile = path.join(directory, "task-link.md");
+		const linkPath = path.join(directory, ...(local ? ["artifacts", "local"] : []), "task-link.md");
+		const taskFile = local ? "local://task-link.md" : linkPath;
 		await Bun.write(safe, "Approved assignment.");
 		await Bun.write(restricted, "Unapproved restricted assignment.");
-		await fs.promises.symlink(safe, taskFile);
-		return { safe, restricted, taskFile };
+		await fs.promises.mkdir(path.dirname(linkPath), { recursive: true });
+		await fs.promises.symlink(safe, linkPath);
+		return { safe, restricted, taskFile, linkPath };
 	}
 
-	it("reads the approved target when its submitted symlink changes while approval is pending", async () => {
-		const { taskFile, restricted } = await linkedFiles();
-		const { wrapper, context } = await createWrapper(async () => {
-			await fs.promises.unlink(taskFile);
-			await fs.promises.symlink(restricted, taskFile);
-			return "Approve";
-		});
+	it.each([false, true])(
+		"reads the approved target when its symlink changes while approval is pending (local=%s)",
+		async local => {
+			const { taskFile, restricted, linkPath } = await linkedFiles(local);
+			const { wrapper, context } = await createWrapper(async () => {
+				await fs.promises.unlink(linkPath);
+				await fs.promises.symlink(restricted, linkPath);
+				return "Approve";
+			});
 
-		const result = await wrapper.execute("swapped-link", { taskFile }, undefined, undefined, context);
+			const result = await wrapper.execute("swapped-link", { taskFile }, undefined, undefined, context);
 
-		expect(result.isError).not.toBe(true);
-		expect(executions.map(item => item.assignment)).toEqual(["Approved assignment."]);
-	});
+			expect(result.isError).not.toBe(true);
+			expect(executions.map(item => item.assignment)).toEqual(["Approved assignment."]);
+		},
+	);
 
 	it.each(["file", "ancestor", "regular-file"])(
 		"rejects an approved %s replaced before dispatch",
