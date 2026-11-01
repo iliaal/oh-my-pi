@@ -30,6 +30,7 @@ async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 
 describe("taskFile dispatch", () => {
 	let directory: string;
+	const fileModel = createMockModel({ id: "file-worker" });
 	const managers: AsyncJobManager[] = [];
 	const executions: ExecutorOptions[] = [];
 	const gates = new Map<string, PromiseWithResolvers<void>>();
@@ -99,6 +100,7 @@ describe("taskFile dispatch", () => {
 			settings: Settings.isolated({ "async.enabled": manager !== undefined, "task.batch": batch, ...settings }),
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
+			modelRegistry: { getAll: () => [fileModel], getAvailable: () => [fileModel] },
 			localProtocolOptions: { getArtifactsDir: () => path.join(directory, "artifacts") },
 			asyncJobManager: manager,
 		} as unknown as ToolSession);
@@ -113,6 +115,46 @@ describe("taskFile dispatch", () => {
 
 		expect(result.isError).toBe(true);
 		expect(textOf(result)).toContain("task.file");
+		expect(executions).toHaveLength(0);
+	});
+
+	it.each([false, true])("combines taskFile with an approved per-call model (batch=%s)", async batch => {
+		const source = "Complete the file-backed assignment.";
+		const taskFile = path.join(directory, "approved-model.md");
+		await Bun.write(taskFile, source);
+		const tool = await createTool(batch, undefined, {
+			"task.perCallModel": "on",
+			modelRoles: { review: "mock/file-worker" },
+		});
+		const item = { name: "FileModel", taskFile, model: "mock/file-worker", solutionSpace: "one defined change" };
+
+		const result = await tool.execute("file-model", batch ? { context: "Shared context.", tasks: [item] } : item);
+
+		expect(result.isError).not.toBe(true);
+		expect(executions).toHaveLength(1);
+		expect(executions[0]).toMatchObject({
+			assignment: source,
+			modelOverride: ["mock/file-worker"],
+			perCallModelGrants: { agentName: "task" },
+		});
+		expect(result.details?.results[0]).toMatchObject({
+			taskFile,
+			taskFileSha256: await sha256(new TextEncoder().encode(source)),
+		});
+	});
+
+	// `off` and `eval` refuse task calls through the same gate; one mode per shape covers it.
+	it.each([
+		["off", false],
+		["eval", true],
+	] as const)("checks the per-call gate before reading taskFile (mode=%s, batch=%s)", async (mode, batch) => {
+		const tool = await createTool(batch, undefined, { "task.perCallModel": mode });
+		const item = { taskFile: path.join(directory, "missing.md"), model: "@review" };
+
+		const result = await tool.execute("file-model-disabled", batch ? { context: "Context.", tasks: [item] } : item);
+
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain(`task.perCallModel: ${mode}`);
 		expect(executions).toHaveLength(0);
 	});
 
