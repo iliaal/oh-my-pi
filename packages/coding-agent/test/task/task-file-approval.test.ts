@@ -17,6 +17,8 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { approvalCacheKeyForPath } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
+import { withToolApprovalScope } from "@oh-my-pi/pi-coding-agent/tools/approval-scope";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 
 describe("taskFile approval binding", () => {
@@ -62,11 +64,16 @@ describe("taskFile approval binding", () => {
 		await fs.promises.rm(directory, { recursive: true, force: true });
 	});
 
-	async function createWrapper(select: ExtensionUIContext["select"], mode = "always-ask") {
+	async function createWrapper(
+		select: ExtensionUIContext["select"],
+		mode = "always-ask",
+		restrictedFolders = [path.join(directory, "restricted")],
+	) {
 		const settings = Settings.isolated({
 			"async.enabled": false,
+			"task.file": true,
 			"tools.approvalMode": mode,
-			"tools.restrictedFolders": [path.join(directory, "restricted")],
+			"tools.restrictedFolders": restrictedFolders,
 		});
 		const tool = await TaskTool.create({
 			cwd: directory,
@@ -92,6 +99,7 @@ describe("taskFile approval binding", () => {
 				description: tool.description,
 				parameters: tool.parameters,
 				approval: tool.approval,
+				bindApprovalTargets: tool.bindApprovalTargets,
 				approvalRestrictionPaths: tool.approvalRestrictionPaths,
 				formatApprovalDetails: tool.formatApprovalDetails,
 				execute: tool.execute.bind(tool),
@@ -107,7 +115,7 @@ describe("taskFile approval binding", () => {
 			hasQueuedMessages: () => false,
 			abort: () => undefined,
 		};
-		return { wrapper, context, runner };
+		return { wrapper, context, runner, tool };
 	}
 
 	async function linkedFiles(local = false) {
@@ -125,10 +133,13 @@ describe("taskFile approval binding", () => {
 	it.each([false, true])(
 		"reads the approved target when its symlink changes while approval is pending (local=%s)",
 		async local => {
-			const { taskFile, restricted, linkPath } = await linkedFiles(local);
-			const { wrapper, context } = await createWrapper(async () => {
+			const { safe, taskFile, restricted, linkPath } = await linkedFiles(local);
+			const expectedPath = `Task file: ${JSON.stringify(taskFile)} -> ${JSON.stringify(safe)}`;
+			const { wrapper, context, tool } = await createWrapper(async title => {
+				expect(title).toContain(expectedPath);
 				await fs.promises.unlink(linkPath);
 				await fs.promises.symlink(restricted, linkPath);
+				expect(tool.formatApprovalDetails({ taskFile })).toContain(expectedPath);
 				return "Approve";
 			});
 
@@ -138,6 +149,67 @@ describe("taskFile approval binding", () => {
 			expect(executions.map(item => item.assignment)).toEqual(["Approved assignment."]);
 		},
 	);
+
+	it("shows each bound batch target after an inline item", async () => {
+		const { safe, taskFile } = await linkedFiles(true);
+		const direct = path.join(directory, "direct.md");
+		await Bun.write(direct, "Direct assignment.");
+		const { wrapper, context } = await createWrapper(async title => {
+			expect(title).toContain(`Task 2 file: ${JSON.stringify(taskFile)} -> ${JSON.stringify(safe)}`);
+			expect(title.split("\n")).toContain(`Task 3 file: ${JSON.stringify(direct)}`);
+			return "Approve";
+		});
+
+		const result = await wrapper.execute(
+			"batch-target-display",
+			{
+				context: "Complete all assignments.",
+				tasks: [{ task: "Inline assignment." }, { taskFile }, { taskFile: direct }],
+			},
+			undefined,
+			undefined,
+			context,
+		);
+
+		expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+		expect(executions.map(item => item.assignment).sort()).toEqual([
+			"Approved assignment.",
+			"Direct assignment.",
+			"Inline assignment.",
+		]);
+	});
+
+	it("does not authorize direct execution by querying restriction paths", async () => {
+		const { safe, taskFile } = await linkedFiles();
+		const { tool } = await createWrapper(async () => "Approve");
+
+		const result = await withToolApprovalScope(async () => {
+			expect(tool.approvalRestrictionPaths({ taskFile })).toEqual([approvalCacheKeyForPath(safe)]);
+			return tool.execute("unbound-direct-call", { taskFile });
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.content).toEqual([
+			expect.objectContaining({ text: expect.stringContaining("was not included in this call's approval") }),
+		]);
+		expect(executions).toHaveLength(0);
+	});
+
+	it("omits unresolved local URLs from restriction targets and reports the dispatch error", async () => {
+		const taskFile = "local://%ZZ";
+		const { wrapper, context, tool } = await createWrapper(async () => {
+			expect(tool.approvalRestrictionPaths({ taskFile })).toBeUndefined();
+			return "Approve";
+		});
+
+		const result = await wrapper.execute("unresolved-file", { taskFile }, undefined, undefined, context);
+
+		expect(result.isError).toBe(true);
+		expect(result.content).toEqual([
+			expect.objectContaining({ text: expect.stringContaining("does not resolve to a local file") }),
+		]);
+		expect(executions).toHaveLength(0);
+	});
 
 	it.each(["file", "ancestor", "regular-file"])(
 		"rejects an approved %s replaced before dispatch",
@@ -164,10 +236,56 @@ describe("taskFile approval binding", () => {
 			const result = await wrapper.execute(`replaced-${replacement}`, { taskFile }, undefined, undefined, context);
 
 			expect(result.isError).toBe(true);
-			expect(result.content).toEqual([expect.objectContaining({ text: expect.stringContaining("taskFile") })]);
+			expect(result.content).toEqual([
+				expect.objectContaining({ text: expect.stringContaining("changed after approval; retry the call") }),
+			]);
 			expect(executions).toHaveLength(0);
 		},
 	);
+
+	it("binds task files even without restricted folders", async () => {
+		const { taskFile, restricted } = await linkedFiles();
+		const { wrapper, context } = await createWrapper(
+			async () => {
+				await fs.promises.unlink(taskFile);
+				await fs.promises.symlink(restricted, taskFile);
+				return "Approve";
+			},
+			"always-ask",
+			[],
+		);
+
+		const result = await wrapper.execute("no-restrictions", { taskFile }, undefined, undefined, context);
+
+		expect(result.isError).not.toBe(true);
+		expect(executions.map(item => item.assignment)).toEqual(["Approved assignment."]);
+	});
+
+	it("rejects the whole batch when one approved target is replaced", async () => {
+		const first = path.join(directory, "first.md");
+		const second = path.join(directory, "second.md");
+		await Bun.write(first, "First assignment.");
+		await Bun.write(second, "Second assignment.");
+		const { wrapper, context } = await createWrapper(async () => {
+			await fs.promises.rename(second, `${second}-old`);
+			await Bun.write(second, "Replacement assignment.");
+			return "Approve";
+		});
+
+		const result = await wrapper.execute(
+			"replaced-batch-target",
+			{ context: "Complete both assignments.", tasks: [{ taskFile: first }, { taskFile: second }] },
+			undefined,
+			undefined,
+			context,
+		);
+
+		expect(result.isError).toBe(true);
+		expect(result.content).toEqual([
+			expect.objectContaining({ text: expect.stringContaining("changed after approval; retry the call") }),
+		]);
+		expect(executions).toHaveLength(0);
+	});
 
 	it("keeps stable symlinks and reads updated bytes and hash at dispatch", async () => {
 		const { safe, taskFile } = await linkedFiles();
@@ -182,7 +300,7 @@ describe("taskFile approval binding", () => {
 
 		expect(result.isError).not.toBe(true);
 		expect(executions.map(item => item.assignment)).toEqual(["Updated after approval began."]);
-		expect(result.details?.progress?.[0]).toMatchObject({ taskFile, taskFileSha256: digest });
+		expect(result.details?.results[0]).toMatchObject({ taskFile, taskFileSha256: digest });
 	});
 
 	it("discards denied-call bindings before the same args object is reused", async () => {
@@ -289,7 +407,7 @@ describe("taskFile approval binding", () => {
 		expect(executions.map(item => item.assignment)).toEqual(["Preflight replacement."]);
 	});
 
-	it("cannot read a restricted replacement after an automatic approval", async () => {
+	it("reads the bound target when its symlink changes after automatic approval", async () => {
 		const { taskFile, restricted } = await linkedFiles();
 		const select = vi.fn(async () => "Deny");
 		const { wrapper, context, runner } = await createWrapper(select, "yolo");

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { approvalCacheKeyForPath } from "../tools/approval-cache";
-import { toolApprovalState } from "../tools/approval-scope";
+import { toolApprovalScopeToken } from "../tools/approval-scope";
 
 interface TaskFileIdentity {
 	dev: bigint;
@@ -11,7 +11,7 @@ interface TaskFileIdentity {
 
 interface TaskFileSnapshot {
 	path: string;
-	target: string;
+	target?: string;
 	identity?: TaskFileIdentity;
 	error?: string;
 }
@@ -20,6 +20,8 @@ interface TaskFileApprovalState {
 	files: Map<string, TaskFileSnapshot>;
 	targets: string[];
 }
+
+const approvalStates = new WeakMap<object, WeakMap<object, TaskFileApprovalState>>();
 
 function captureTaskFile(taskFile: string): TaskFileSnapshot {
 	let filePath = taskFile;
@@ -37,25 +39,42 @@ function captureTaskFile(taskFile: string): TaskFileSnapshot {
 	}
 }
 
+/** Bind task files once per owner in the wrapper's invocation scope, after extension preflight. */
+export function bindTaskFileApproval(
+	owner: object,
+	taskFiles: string[],
+	resolvePath: (taskFile: string) => string | undefined,
+): void {
+	const scope = toolApprovalScopeToken();
+	if (!scope) return;
+	let owners = approvalStates.get(scope);
+	if (!owners) {
+		owners = new WeakMap();
+		approvalStates.set(scope, owners);
+	}
+	if (owners.has(owner)) return;
+	const files = new Map<string, TaskFileSnapshot>(
+		[...new Set(taskFiles)].map(taskFile => {
+			const filePath = resolvePath(taskFile);
+			const snapshot =
+				filePath === undefined
+					? { path: taskFile, error: "does not resolve to a local file" }
+					: captureTaskFile(filePath);
+			return [taskFile, snapshot];
+		}),
+	);
+	const targets = [...files.values()].flatMap(file => (file.target === undefined ? [] : [file.target]));
+	owners.set(owner, { files, targets });
+}
+
+/** Query bound restriction targets, or resolve paths before binding, without changing approval state. */
 export function taskFileRestrictionPaths(
 	owner: object,
 	taskFiles: string[],
 	resolvePath: (taskFile: string) => string | undefined,
 ): string[] | undefined {
-	const state = toolApprovalState<TaskFileApprovalState>(owner, () => {
-		const files = new Map(
-			[...new Set(taskFiles)].map(taskFile => {
-				const filePath = resolvePath(taskFile);
-				const snapshot =
-					filePath === undefined
-						? { path: taskFile, target: taskFile, error: "does not resolve to a local file" }
-						: captureTaskFile(filePath);
-				return [taskFile, snapshot];
-			}),
-		);
-		const targets = [...files.values()].map(file => file.target);
-		return { files, targets };
-	});
+	const scope = toolApprovalScopeToken();
+	const state = scope ? approvalStates.get(scope)?.get(owner) : undefined;
 	if (state) return state.targets.length > 0 ? state.targets : undefined;
 	return taskFiles.flatMap(taskFile => {
 		const filePath = resolvePath(taskFile);
@@ -63,15 +82,28 @@ export function taskFileRestrictionPaths(
 	});
 }
 
+/** Read the captured target for approval display without resolving paths or surfacing capture errors. */
+export function taskFileApprovalPath(owner: object, taskFile: string): string | undefined {
+	const scope = toolApprovalScopeToken();
+	const snapshot = scope ? approvalStates.get(scope)?.get(owner)?.files.get(taskFile) : undefined;
+	return snapshot?.target === undefined ? undefined : snapshot.path;
+}
+
+/**
+ * Read a captured task file without changing approval state. Return undefined for unwrapped execution;
+ * within a scope, throw if the file was not bound or its capture failed.
+ * Direct calls inside another tool's scope also require a binding; they are not unwrapped execution.
+ */
 export function approvedTaskFile(owner: object, taskFile: string): TaskFileSnapshot | undefined {
-	const state = toolApprovalState<TaskFileApprovalState>(owner, () => ({ files: new Map(), targets: [] }));
-	if (!state) return undefined;
-	const snapshot = state.files.get(taskFile);
+	const scope = toolApprovalScopeToken();
+	if (!scope) return undefined;
+	const snapshot = approvalStates.get(scope)?.get(owner)?.files.get(taskFile);
 	if (!snapshot) throw new Error("was not included in this call's approval; retry the call");
 	if (snapshot.error) throw new Error(snapshot.error);
 	return snapshot;
 }
 
+/** Check the opened file's identity against its approval capture; contents may still change in place. */
 export function taskFileMatchesApproval(stat: fs.BigIntStats, snapshot: TaskFileSnapshot): boolean {
 	const identity = snapshot.identity;
 	return (

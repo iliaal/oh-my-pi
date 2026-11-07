@@ -222,7 +222,7 @@ describe("taskFile dispatch", () => {
 	});
 
 	it.each([false, true])(
-		"preserves a large file verbatim in assignments and recorded model calls (batch=%s)",
+		"preserves a large file in assignments and recorded model calls, normalizing prompt line endings (batch=%s)",
 		async batch => {
 			const taskFile = path.join(directory, "assignment.md");
 			const source = ` \r\n${"Inspect <widget> & {{literal}}: café 🦀\tdata  \r\n\r\n\r\n|cell| value |\r\n".repeat(3_000)}  \n`;
@@ -270,7 +270,7 @@ describe("taskFile dispatch", () => {
 			const assignment = source.trim();
 			const dispatched = executions.find(item => item.id === "FileTask");
 			expect(dispatched?.assignment).toBe(assignment);
-			expect(dispatched?.task).toContain(assignment);
+			expect(dispatched?.task).toContain(assignment.replace(/\r\n?/g, "\n"));
 			expect(toolResult.details.results.find(item => item.id === "FileTask")?.assignment).toBe(assignment);
 			expect(toolResult.details.progress?.find(item => item.id === "FileTask")).toMatchObject({
 				assignment,
@@ -283,6 +283,30 @@ describe("taskFile dispatch", () => {
 			}
 		},
 	);
+
+	it("keeps instruction whitespace, identically for file and inline text", async () => {
+		const lines = [
+			"First instruction.  ",
+			"",
+			"",
+			"Second paragraph.",
+			"",
+			"| column | value |",
+			"| --- | --- |",
+			"| a  |  b |",
+		];
+		const source = ` \r\n${lines.join("\r\n")}\r\n\t `;
+		const taskFile = path.join(directory, "formatted.md");
+		await Bun.write(taskFile, source);
+		const tool = await createTool();
+
+		await tool.execute("file", { name: "File", taskFile });
+		await tool.execute("inline", { name: "Inline", task: source });
+
+		expect(executions).toHaveLength(2);
+		expect(executions[0].task).toBe(executions[1].task);
+		expect(executions[0].task).toEndWith(`\n${lines.join("\n")}`);
+	});
 
 	it.each([
 		{ batch: false, isolation: false },
@@ -349,7 +373,7 @@ describe("taskFile dispatch", () => {
 		expect(job.status).toBe("completed");
 		const dispatched = executions.find(item => item.id === "AsyncFile");
 		expect(dispatched?.assignment).toBe(source.trim());
-		expect(dispatched?.task).toContain(source.trim());
+		expect(dispatched?.task).toContain(source.trim().replace(/\r\n?/g, "\n"));
 		expect(updates.at(-1)?.progress?.[0]).toMatchObject({ ...expected, status: "completed" });
 	});
 

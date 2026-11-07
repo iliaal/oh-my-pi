@@ -15,7 +15,7 @@ Use most specific agent.{{#if scoutAvailable}} Read-only research MUST use `scou
 Shared edits need one integration owner; give each task its files. Set interfaces in {{#if batchEnabled}}`context`{{else}}the task{{/if}}. Every task MUST skip build/lint/tests/formatters mid-flight; run once afterward.
 
 # Inputs
-{{#if file}}`taskFile`: absolute path or `local://` UTF-8 file, at most 4 MiB; contents become the task, read once at dispatch. Exactly one of `task`/`taskFile`. Outer whitespace is trimmed; interior whitespace is preserved. Prefer `taskFile` for generated instructions larger than a few KB that must pass verbatim.
+{{#if file}}`taskFile`: absolute path or `local://` UTF-8 file, at most 4 MiB; contents become the task, read once at dispatch. Exactly one of `task`/`taskFile`. Outer whitespace is trimmed; interior whitespace is preserved, with line endings normalized to LF in the prompt. Prefer `taskFile` for generated instructions larger than a few KB that must preserve formatting.
 {{/if}}
 `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{{#if structured}} `outputSchema` overrides agent/session schemas.{{/if}}
 `solutionSpace`: describe how open-ended the child's problem is: whether the fix or design is given, or which causes or designs remain open. Volume of work does not widen it; NEVER mention sibling agents or coordination. (`one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`; `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`)

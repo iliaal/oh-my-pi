@@ -25,7 +25,7 @@ import type {
 	ToolSpeculationPolicy,
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { $env, isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { $env, hasFsCode, isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
@@ -41,7 +41,6 @@ import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { isIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
-import { approvedTaskFile, taskFileMatchesApproval, taskFileRestrictionPaths } from "./file-approval";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, type ResolvedSpawnPolicy, resolveSpawnPolicy } from "./spawn-policy";
 import { isBundledSeance, seanceTaskGuidance, seanceTaskSchemaFields, validateSeanceParams } from "./seance";
@@ -61,6 +60,13 @@ import { InternalUrlRouter } from "../internal-urls/router";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
+import {
+	approvedTaskFile,
+	bindTaskFileApproval,
+	taskFileApprovalPath,
+	taskFileMatchesApproval,
+	taskFileRestrictionPaths,
+} from "./file-approval";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
@@ -409,6 +415,12 @@ interface SpawnParams extends TaskParams {
 	taskFileSha256?: string;
 }
 
+function submittedTaskFiles(args: unknown): string[] {
+	if (!isRecord(args)) return [];
+	const items = Array.isArray(args.tasks) ? args.tasks : [args];
+	return items.flatMap(item => (isRecord(item) && typeof item.taskFile === "string" ? [item.taskFile] : []));
+}
+
 /** The filesystem path a `taskFile` names; approval and dispatch share it so both see the same file. */
 function taskFilePath(session: ToolSession, taskFile: string): string | undefined {
 	return taskFile.startsWith("local://")
@@ -423,17 +435,20 @@ async function resolveTaskFile(owner: object, session: ToolSession, item: TaskIt
 		const filePath = approved?.path ?? taskFilePath(session, item.taskFile);
 		if (filePath === undefined) throw new Error("does not resolve to a local file");
 		// On POSIX, a non-blocking open lets fstat reject a FIFO without waiting for a writer.
-		const file = await fs.open(
-			filePath,
-			fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (approved ? fs.constants.O_NOFOLLOW : 0),
-		);
+		const file = await fs
+			.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (approved ? fs.constants.O_NOFOLLOW : 0))
+			.catch(error => {
+				if (approved && (hasFsCode(error, "ELOOP") || hasFsCode(error, "ENOENT") || hasFsCode(error, "ENOTDIR"))) {
+					throw new Error("changed after approval; retry the call");
+				}
+				throw error;
+			});
 		try {
 			const stat = await file.stat({ bigint: true });
-			if (!stat.isFile()) throw new Error("must resolve to a regular file");
 			if (approved && !taskFileMatchesApproval(stat, approved)) {
 				throw new Error("changed after approval; retry the call");
 			}
-			if (stat.size > MAX_TASK_FILE_BYTES) throw new Error("exceeds the 4 MiB limit");
+			if (!stat.isFile()) throw new Error("must resolve to a regular file");
 			const bytes = await Bun.file(file.fd)
 				.slice(0, MAX_TASK_FILE_BYTES + 1)
 				.bytes();
@@ -724,19 +739,24 @@ export async function refreshAgentDiscovery(cwd: string, extensionRoots?: Effect
 export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme> {
 	readonly name = "task";
 	readonly approval = "exec" as const;
+	readonly bindApprovalTargets = (args: unknown): void => {
+		bindTaskFileApproval(this, submittedTaskFiles(args), taskFile => taskFilePath(this.session, taskFile));
+	};
 	// Restricted folders cover task files, but approvals are never remembered per file: the grant would
 	// cover whatever the path holds later, and inline items in the same batch.
 	readonly approvalRestrictionPaths = (args: unknown): readonly string[] | undefined => {
-		if (!isRecord(args)) return undefined;
-		const items = Array.isArray(args.tasks) ? args.tasks : [args];
-		const taskFiles = items.flatMap(item =>
-			isRecord(item) && typeof item.taskFile === "string" ? [item.taskFile] : [],
-		);
-		return taskFileRestrictionPaths(this, taskFiles, taskFile => taskFilePath(this.session, taskFile));
+		return taskFileRestrictionPaths(this, submittedTaskFiles(args), taskFile => taskFilePath(this.session, taskFile));
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<TaskParams>;
 		const lines: string[] = [];
+		const formatTaskFile = (taskFile: string): string => {
+			const submitted = truncateForPrompt(sanitizeText(JSON.stringify(taskFile)));
+			const target = taskFileApprovalPath(this, taskFile);
+			return target !== undefined && target !== taskFile
+				? `${submitted} -> ${truncateForPrompt(sanitizeText(JSON.stringify(target)))}`
+				: submitted;
+		};
 		if (typeof params.agent === "string") {
 			lines.push(`Agent: ${truncateForPrompt(params.agent)}`);
 		}
@@ -750,7 +770,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			lines.push(`Task:\n${truncateForPrompt(params.task)}`);
 		}
 		if (typeof params.taskFile === "string") {
-			lines.push(`Task file: ${truncateForPrompt(sanitizeText(JSON.stringify(params.taskFile)))}`);
+			lines.push(`Task file: ${formatTaskFile(params.taskFile)}`);
 		}
 		if (typeof params.context === "string" && params.context.trim()) {
 			lines.push(`Context:\n${truncateForPrompt(params.context)}`);
@@ -788,7 +808,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					lines.push(`Task ${index + 1} model: ${truncateForPrompt(item.model)}`);
 				}
 				if (isRecord(item) && typeof item.taskFile === "string") {
-					lines.push(`Task ${index + 1} file: ${truncateForPrompt(sanitizeText(JSON.stringify(item.taskFile)))}`);
+					lines.push(`Task ${index + 1} file: ${formatTaskFile(item.taskFile)}`);
 				}
 			}
 			if (tasks.length > 1) {
@@ -1331,7 +1351,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentSource,
 					modelRole: policy.modelRole,
 					status: "pending",
-					task: renderSubagentUserPrompt(assignment, item.taskFile !== undefined),
+					task: renderSubagentUserPrompt(assignment),
 					assignment,
 					...(item.taskFile !== undefined ? { taskFile: item.taskFile, taskFileSha256: item.taskFileSha256 } : {}),
 					recentTools: [],
@@ -1937,7 +1957,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				session: this.session,
 				invocationKind: "task",
 				assignment,
-				verbatimAssignment: params.taskFile !== undefined,
 				context,
 				agent: params.agent,
 				sourceSession: params.sourceSession,
