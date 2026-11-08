@@ -5,6 +5,17 @@
 ### Added
 
 - Added `scheduleLong`, a cancellable callback timer for delays past the native timer limit, with an `unref` option ([#17729](https://github.com/can1357/oh-my-pi/pull/17729) by [@iliaal](https://github.com/iliaal))
+## [18.18.2] - 2026-11-08
+
+### Added
+
+- Added utilities for reading OpenTelemetry configuration from omp-managed `.env` files, including `$otelEnv` and `withOmpOtelEnv`.
+- Added filesystem path utilities for checking paths through symlinked roots, including paths that do not yet exist, and for optionally propagating filesystem errors in directory checks.
+
+### Fixed
+
+- Fixed relaxed JSON parsing so `__proto__` is preserved as a regular own property rather than modifying the parsed object's prototype.
+- Fixed SIGHUP handling so stopped terminal sessions display recovery hints, including the `--resume` command.
 
 ## [18.18.0] - 2026-11-07
 
