@@ -11,14 +11,9 @@ import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
+import { waitFor } from "../helpers/wait-for";
 import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
-import {
-	type HostObservations,
-	instrumentRelay,
-	makeHostContext,
-	makeSnapshot,
-	waitFor,
-} from "./helpers/throttled-host";
+import { type HostObservations, instrumentRelay, makeHostContext, makeSnapshot } from "./helpers/throttled-host";
 
 /**
  * Kept under the 256-frame send buffer because the abuser's own socket queues
