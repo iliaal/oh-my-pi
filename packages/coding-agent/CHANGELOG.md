@@ -13,6 +13,7 @@
 ### Fixed
 
 - WSL host discovery and file opening keep the interface responsive while resolving Windows paths, with a timeout for stalled path conversion ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+
 ## [18.19.0] - 2026-11-12
 
 ### Breaking Changes

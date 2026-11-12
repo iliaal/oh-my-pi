@@ -53,15 +53,17 @@ const effortRule = '"lo" | "med" | "hi"' as const;
 // field added there fails to compile until it is listed here too; a missed key
 // would be dropped on batch items.
 const GATED_ITEM_KEY_SET = { sourceSession: true, model: true } as const satisfies Record<SeanceItemKey, true>;
-const GATED_ITEM_KEYS = Object.keys(GATED_ITEM_KEY_SET);
+const GATED_ITEM_KEYS = [...Object.keys(GATED_ITEM_KEY_SET), "taskFile"];
 
 /**
  * Keep a batch item's gated keys through undeclared-key deletion: argument
  * validation re-attaches only root keys, so without this an undeclared
  * `tasks[].model` or `tasks[].sourceSession` is deleted before execute()
  * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
+ * model while the caller believes it pinned another. `tasks[].taskFile` is kept
+ * for the same reason when `task.steps` or `task.file=false` leaves it
+ * undeclared: execute() must refuse it rather than run unhashed instructions.
+ * Other stale item keys are still deleted, and the wire schema is unchanged.
  */
 function keepGatedItemKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {

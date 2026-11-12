@@ -134,6 +134,18 @@ describe("task wire schema", () => {
 		expect(item.task).toBe("x");
 	});
 
+	it.each([
+		["steps on", { isolationEnabled: false, batchEnabled: true, steps: true, file: true }, { steps: ["a"] }],
+		["task.file off", { isolationEnabled: false, batchEnabled: true, file: false }, { task: "x" }],
+		["isolated steps on", { isolationEnabled: true, batchEnabled: true, steps: true, file: true }, { steps: ["a"] }],
+	] as const)("keeps an undeclared batch-item taskFile for the execute() refusal (%s)", (_path, options, source) => {
+		const batch = getTaskSchema(options);
+		const items = parsedItems(
+			batch({ context: "ctx", tasks: [{ ...source, taskFile: "/tmp/prompt.md", solutionSpace: "c" }] }),
+		);
+		expect(items[0]?.taskFile).toBe("/tmp/prompt.md");
+	});
+
 	it("rejects a batch-level specialist instead of silently spawning the default agent", () => {
 		for (const options of [
 			{ isolationEnabled: false, batchEnabled: true },

@@ -578,4 +578,27 @@ describe("taskFile dispatch", () => {
 		expect(textOf(result)).toContain("takes `steps` or `taskFile`, not both");
 		expect(executions).toHaveLength(0);
 	});
+
+	it.each([
+		{ settings: { "task.steps": true }, source: { steps: ["Step one."] }, refusal: "not both" },
+		{ settings: { "task.file": false }, source: { task: "Inline." }, refusal: "task.file is disabled" },
+	])(
+		"refuses a batch-item taskFile the wire schema leaves undeclared ($refusal)",
+		async ({ settings, source, refusal }) => {
+			const taskFile = path.join(directory, "undeclared.md");
+			await Bun.write(taskFile, "File task.");
+			const tool = await createTool(true, undefined, settings);
+			const parsed = tool.parameters({
+				context: "Context.",
+				tasks: [{ name: "Undeclared", ...source, taskFile, solutionSpace: "c" }],
+			});
+			expect(parsed instanceof type.errors).toBe(false);
+
+			const result = await tool.execute("undeclared-file", parsed as Parameters<typeof tool.execute>[1]);
+
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toContain(refusal);
+			expect(executions).toHaveLength(0);
+		},
+	);
 });
