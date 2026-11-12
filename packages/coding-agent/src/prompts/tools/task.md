@@ -42,8 +42,13 @@ Run one agent synchronously.
   - Children start blank;{{#if ircEnabled}} parent IRC steers immediately;{{/if}} large payloads via local://<path>, NEVER inline.
   - Independent work → separate tasks.
 {{else}}
-- `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
+- `task`{{#if file}} or the contents of `taskFile`{{/if}}: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
   - Children start blank;{{#if ircEnabled}} parent IRC steers immediately;{{/if}} large payloads via local://<path>, NEVER inline.
+{{#if file}}
+- `taskFile`: absolute path or `local://` UTF-8 file, at most 4 MiB; contents become the task, read once at dispatch. Exactly one of `task`/`taskFile`.
+  - Outer whitespace is trimmed; interior whitespace is preserved, with line endings normalized to LF in the prompt.
+  - Prefer `taskFile` for generated instructions larger than a few KB that must preserve formatting.
+{{/if}}
 {{/if}}
 - `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{{#if structured}} `outputSchema` overrides agent/session schemas.{{/if}}
 - `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.

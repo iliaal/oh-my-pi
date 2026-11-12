@@ -8,7 +8,7 @@
 
 ### Changed
 
-- Kept file-backed task instructions enabled by default in the local build and retained completed progress metadata ([#17133](https://github.com/can1357/oh-my-pi/pull/17133) by [@iliaal](https://github.com/iliaal)).
+- Retained the task tool's `taskFile` field and the `task.file` setting (default on) in the local build after their upstream removal: `taskFile` works beside `task.steps`, and completed results keep their progress metadata ([#17133](https://github.com/can1357/oh-my-pi/pull/17133) by [@iliaal](https://github.com/iliaal)).
 
 ### Fixed
 

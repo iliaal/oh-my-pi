@@ -485,9 +485,10 @@ function renderTaskSection(
 	return lines;
 }
 
-/** A spawn's preview text: its `task`, else its first streamed step. */
-function taskPreviewText(task: unknown, steps: unknown): string {
+/** A spawn's preview text: its `task`, else its shortened `taskFile` path, else its first streamed step. */
+function taskPreviewText(task: unknown, taskFile: unknown, steps: unknown): string {
 	if (typeof task === "string") return task;
+	if (typeof taskFile === "string") return flattenLine(replaceTabs(shortenPath(sanitizeText(taskFile))));
 	return Array.isArray(steps) && typeof steps[0] === "string" ? steps[0] : "";
 }
 
@@ -537,7 +538,7 @@ function renderTaskCallLines(args: Partial<TaskParams> | undefined, theme: Theme
 
 	const rawName = typeof args.name === "string" ? args.name.trim() : "";
 	const idLabel = rawName ? formatTaskId(rawName) : "";
-	const brief = taskFirstLine(taskPreviewText(args.task, args.steps));
+	const brief = taskFirstLine(taskPreviewText(args.task, args.taskFile, args.steps));
 	if (idLabel || brief) {
 		let line = `${bullet} ${theme.fg("accent", theme.bold(idLabel || "agent"))}`;
 		if (brief) {
@@ -574,7 +575,7 @@ function renderTaskItemLines(tasks: TaskItem[] | undefined, theme: Theme): strin
 		const rawName = typeof item?.name === "string" ? item.name.trim() : "";
 		const idLabel = rawName ? formatTaskId(rawName) : `#${i + 1}`;
 		let line = `${bullet} ${theme.fg("accent", theme.bold(idLabel))}`;
-		const brief = taskFirstLine(taskPreviewText(item?.task, item?.steps));
+		const brief = taskFirstLine(taskPreviewText(item?.task, item?.taskFile, item?.steps));
 		if (brief) {
 			line += `: ${theme.fg("muted", previewLine(brief, 64))}`;
 		}
@@ -2074,7 +2075,7 @@ function describeTaskCall(args: TaskParams | undefined): NativeToolView {
 			key,
 		);
 	const flatName = typeof args?.name === "string" ? args.name.trim() : "";
-	const flatBrief = taskPreviewText(args?.task, args?.steps);
+	const flatBrief = taskPreviewText(args?.task, args?.taskFile, args?.steps);
 	if (flatName || taskFirstLine(flatBrief)) {
 		agents.push(
 			pending(
@@ -2093,7 +2094,7 @@ function describeTaskCall(args: TaskParams | undefined): NativeToolView {
 				pending(
 					name ? formatTaskId(name) : `#${index + 1}`,
 					entry?.agent,
-					taskPreviewText(entry?.task, entry?.steps),
+					taskPreviewText(entry?.task, entry?.taskFile, entry?.steps),
 					entry?.isolated,
 					name || `#${index + 1}`,
 				),
@@ -2264,8 +2265,10 @@ export interface TaskItem {
 	sourceSession?: string;
 	/** Bundled seance: override for the source session's saved model. Any other agent: one exact per-call model, gated by `task.perCallModel`. */
 	model?: string | string[];
-	/** Inline instructions; exactly one of task or steps is required. */
+	/** Inline instructions; exactly one of task, taskFile, or steps is required. */
 	task?: string;
+	/** Absolute path or local:// URL to a UTF-8 file whose contents become the task at dispatch (`task.file`). */
+	taskFile?: string;
 	/** Ordered stages sent instead of `task` (`task.steps`), each once the child delivered the previous (several share a prompt past four). */
 	steps?: string[];
 	/** How open-ended the work is; required by the schema and the child's sole `auto` thinking classification input. */
@@ -2299,6 +2302,8 @@ export interface TaskParams {
 	model?: string | string[];
 	/** The work (flat form). */
 	task?: string;
+	/** Absolute path or local:// URL to a UTF-8 file (flat form), mutually exclusive with task and steps. */
+	taskFile?: string;
 	/** Ordered stages (flat form); see {@link TaskItem.steps}. */
 	steps?: string[];
 	/** How open-ended the work is (flat form); see {@link TaskItem.solutionSpace}. */
@@ -2389,6 +2394,9 @@ export interface AgentProgress {
 	status: "pending" | "running" | "completed" | "failed" | "aborted";
 	task: string;
 	assignment?: string;
+	taskFile?: string;
+	/** SHA-256 of the exact task file bytes before decoding and trimming. */
+	taskFileSha256?: string;
 	description?: string;
 	lastIntent?: string;
 	currentTool?: string;
@@ -2497,6 +2505,8 @@ export interface SingleResult {
 	agentSource: AgentSource;
 	task: string;
 	assignment?: string;
+	taskFile?: string;
+	taskFileSha256?: string;
 	description?: string;
 	lastIntent?: string;
 	exitCode: number;
