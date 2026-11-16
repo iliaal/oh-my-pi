@@ -2261,10 +2261,8 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** Historical source session selected by the bundled consult agent. */
-	sourceSession?: string;
-	/** Bundled seance: override for the source session's saved model. Any other agent: one exact per-call model, gated by `task.perCallModel`. */
-	model?: string | string[];
+	/** One exact per-call model, gated by `task.perCallModel`. */
+	model?: string;
 	/** Inline instructions; exactly one of task, taskFile, or steps is required. */
 	task?: string;
 	/** Absolute path or local:// URL to a UTF-8 file whose contents become the task at dispatch (`task.file`). */
@@ -2296,10 +2294,8 @@ export interface TaskParams {
 	name?: string;
 	/** Agent type to spawn (flat form); omitted values resolve from the session spawn policy. */
 	agent?: string;
-	/** Historical source session selected by the bundled consult agent. */
-	sourceSession?: string;
 	/** See {@link TaskItem.model}. */
-	model?: string | string[];
+	model?: string;
 	/** The work (flat form). */
 	task?: string;
 	/** Absolute path or local:// URL to a UTF-8 file (flat form), mutually exclusive with task and steps. */

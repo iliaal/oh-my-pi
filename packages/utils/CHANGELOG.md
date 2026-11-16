@@ -5,6 +5,17 @@
 ### Added
 
 - Added `scheduleLong`, a cancellable callback timer for delays past the native timer limit, with an `unref` option ([#17729](https://github.com/can1357/oh-my-pi/pull/17729) by [@iliaal](https://github.com/iliaal))
+## [18.21.0] - 2026-11-16
+
+### Fixed
+
+- Fixed bare URLs swallowing the following word when Korean, Japanese, or Chinese text follows a parenthesized URL without a space.
+
+## [18.20.3] - 2026-11-16
+
+### Fixed
+
+- Fixed HTML-to-Markdown conversion for fetched and pasted HTML to preserve whitespace in inline elements, maintain code indentation in preformatted blocks, and avoid inserting stray blank lines between block elements.
 
 ## [18.20.2] - 2026-11-14
 
