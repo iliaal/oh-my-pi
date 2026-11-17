@@ -323,7 +323,7 @@ describe("task sibling prompt-cache routing", () => {
 				for (const name of ["SiblingA", "SiblingB"]) {
 					const taskFile = directory.join(`${name}.md`);
 					await Bun.write(taskFile, `Review ${name}.`);
-					const result = await tool.execute(name, { name, taskFile });
+					const result = await tool.execute(name, { name, taskFile, outputSchema: {} });
 					expect(result.isError, JSON.stringify(result)).not.toBe(true);
 					expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 				}
@@ -522,7 +522,11 @@ describe("task sibling prompt-cache routing", () => {
 				// boundary verbatim; only the derivation step may decline to use it.
 				expect(parent.getPromptCacheKeyForModel(parent.agent.state.model)).toBe("");
 				const tool = parent.getToolByName("task") as TaskTool;
-				const result = await tool.execute(childName, { name: childName, task: "Review the sibling." });
+				const result = await tool.execute(childName, {
+					name: childName,
+					task: "Review the sibling.",
+					outputSchema: {},
+				});
 				expect(result.isError, JSON.stringify(result)).not.toBe(true);
 				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 			}
@@ -643,7 +647,7 @@ describe("task sibling prompt-cache routing", () => {
 		async function runTask(tool: TaskTool, name: string) {
 			inTaskExecute = true;
 			try {
-				const result = await tool.execute(name, { name, task: `Review ${name}.` });
+				const result = await tool.execute(name, { name, task: `Review ${name}.`, outputSchema: {} });
 				expect(result.isError, JSON.stringify(result)).not.toBe(true);
 				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 			} finally {

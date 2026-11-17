@@ -8,9 +8,16 @@ assert(cli.length > 0, "Usage: bun scripts/install-tests/yield-report.ts <cli> [
 const work = await fs.mkdtemp(path.join(os.tmpdir(), "omp-yield-report-"));
 const cwd = path.join(work, "project");
 const agentDir = path.join(work, "agent");
+const sessionDir = path.join(work, "sessions");
 const extensionPath = path.join(work, "probe.mjs");
 const resultPath = path.join(work, "result.json");
 const report = "# Review report\nNo confirmed defects.\nEvidence: the fixture reached its final report.";
+const outputSchema = {
+	type: "object",
+	properties: { report: { type: "string" } },
+	required: ["report"],
+	additionalProperties: false,
+};
 const requests: unknown[] = [];
 const server = Bun.serve({
 	hostname: "127.0.0.1",
@@ -22,6 +29,12 @@ const server = Bun.serve({
 		};
 		const canYield = body.tools?.some(tool => tool.function.name === "yield");
 		if (canYield) requests.push(body);
+		const yieldArgs =
+			requests.length === 2
+				? { type: ["report"], data: report }
+				: requests.length === 3
+					? { type: "result" }
+					: { error: "The terminal yield did not finish the child" };
 		const submit = canYield && requests.length > 1;
 		const delta = submit
 			? {
@@ -33,16 +46,12 @@ const server = Bun.serve({
 							type: "function",
 							function: {
 								name: "yield",
-								arguments: JSON.stringify(
-									requests.length === 2
-										? { type: "result" }
-										: { type: "result", error: "The omitted-data yield did not finish the child" },
-								),
+								arguments: JSON.stringify(yieldArgs),
 							},
 						},
 					],
 				}
-			: { role: "assistant", content: canYield ? report : "Fixture task" };
+			: { role: "assistant", content: "Interim message. The report is still pending." };
 		const chunk = { id: "fixture", object: "chat.completion.chunk", model: body.model, created: 1 };
 		return new Response(
 			`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n` +
@@ -69,7 +78,7 @@ try {
 	);
 	await Bun.write(
 		extensionPath,
-		`const fixture = ${JSON.stringify({ cwd, agentDir, resultPath, report, baseUrl: server.url.href })};\n` +
+		`const fixture = ${JSON.stringify({ cwd, agentDir, sessionDir, resultPath, outputSchema, baseUrl: server.url.href })};\n` +
 			String.raw`
 import assert from "node:assert/strict";
 
@@ -101,7 +110,7 @@ export default function (api) {
 				cwd: fixture.cwd, agentDir: fixture.agentDir, settings,
 				agentRegistry: new AgentRegistry(),
 				modelRegistry: new ModelRegistry(ctx.modelRegistry.authStorage, fixture.agentDir + "/models.yml"),
-				sessionManager: SessionManager.inMemory(fixture.cwd),
+				sessionManager: SessionManager.create(fixture.cwd, fixture.sessionDir),
 				preloadedExtensionPaths: [], preloadedCustomToolPaths: [],
 				skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [],
 				enableMCP: false, enableLsp: false, enableIrc: false,
@@ -111,11 +120,14 @@ export default function (api) {
 			try {
 				const task = session.getToolByName("task");
 				assert(task, "Native task tool is unavailable");
-				const result = await task.execute("report-child", { agent: "report", task: "Review the fixture" });
-				const child = result.details?.results?.[0];
-				await Bun.write(fixture.resultPath, JSON.stringify(result));
-				assert.equal(child?.exitCode, 0, JSON.stringify(result));
-				assert.equal(child.output, JSON.stringify(fixture.report));
+				const result = await task.execute("report-child", {
+					agent: "report", task: "Review the fixture",
+					outputSchema: fixture.outputSchema, schemaMode: "strict",
+				});
+				const taskResult = result.details?.results?.[0];
+				assert(taskResult?.outputPath, "Task did not publish the report artifact");
+				const reportArtifact = await Bun.file(taskResult.outputPath).json();
+				await Bun.write(fixture.resultPath, JSON.stringify({ result, reportArtifact }));
 			} finally {
 				await session.dispose();
 				ctx.shutdown();
@@ -169,22 +181,30 @@ export default function (api) {
 		new Response(child.stderr).text(),
 	]);
 	assert.equal(exitCode, 0, `Yield report CLI failed (${exitCode})\n${stdout}\n${stderr}`);
-	const result = await Bun.file(resultPath)
+	const { result, reportArtifact } = await Bun.file(resultPath)
 		.json()
 		.catch(error => {
 			throw new Error(`Yield report probe did not complete\n${stdout}\n${stderr}`, { cause: error });
 		});
-	assert(
-		!JSON.stringify({ result, requests, stdout, stderr }).includes("thinking only"),
-		"Native yield refused the preceding report as thinking only",
-	);
-	assert.equal(result.details?.results?.[0]?.exitCode, 0, JSON.stringify(result));
-	assert.equal(result.details.results[0].output, JSON.stringify(report));
-	assert.equal(requests.length, 2, "Expected prose turn and one data-less yield turn");
+	const taskResult = result.details?.results?.[0];
+	assert.equal(taskResult?.exitCode, 0, JSON.stringify(result));
+	assert.deepEqual(taskResult.structuredOutput, {
+		source: "caller",
+		mode: "strict",
+		status: "valid",
+		data: { report },
+	});
+	assert.deepEqual(JSON.parse(taskResult.output), { report });
+	assert.deepEqual(reportArtifact, { report });
+	assert.deepEqual(taskResult.extractedToolData?.yield, [
+		{ status: "success", type: ["report"], data: report },
+		{ status: "success", type: "result" },
+	]);
+	assert.equal(requests.length, 3, "Expected an interim message, a report section, and a data-less terminal yield");
 	const idleReminder = "Last turn had no tool call";
 	assert(!JSON.stringify(requests[0]).includes(idleReminder), "Idle reminder preceded the report");
 	assert(JSON.stringify(requests[1]).includes(idleReminder), "Missing native yield reminder");
-	console.log("Installed CLI omitted-data yield report smoke passed");
+	console.log("Installed CLI schema-based report and data-less section finalization passed");
 } finally {
 	server.stop(true);
 	await fs.rm(work, { recursive: true, force: true });
