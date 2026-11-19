@@ -158,9 +158,6 @@ export function createKernelSessionRegistry<
 	const startingSessions = new Map<string, StartingKernelSession<TSession>>();
 	const resettingSessions = new Map<string, Promise<void>>();
 	const replacingSessionKernels = new Map<TSession, { kernel: TKernel; promise: Promise<TKernel> }>();
-	// Kernel each session record's latest started cell ran on; a different live kernel means the old one died.
-	const servedKernels = new WeakMap<TSession, TKernel>();
-	const idleReapedKernels = new WeakSet<TKernel>();
 	const busySessions = new Map<string, number>();
 	// Owners sharing a key use the latest caller's idle policy. It lives on the record, not the key,
 	// so disposing one record cannot erase the policy a queued caller brings to the record it creates next.
@@ -172,6 +169,20 @@ export function createKernelSessionRegistry<
 	let idleGenerationSeq = 0;
 	// An idle shutdown keeps the session record, so the next call replaces the dead kernel and reports the restart.
 	const reapingSessions = new Map<string, Promise<void>>();
+	// Kernel each session key's latest started cell ran on; a different kernel means the old one's state is gone.
+	// Keyed by the session key string, not the session record, so a disposed and recreated record
+	// (owner release, session switch and back) still reports the loss. Reset and disposeAll clear it.
+	const kernelIds = new WeakMap<TKernel, number>();
+	let nextKernelId = 1;
+	const servedKernels = new Map<string, { id: number; idleReaped: boolean }>();
+	function kernelIdOf(kernel: TKernel): number {
+		let id = kernelIds.get(kernel);
+		if (id === undefined) {
+			id = nextKernelId++;
+			kernelIds.set(kernel, id);
+		}
+		return id;
+	}
 
 	const context: KernelSessionRegistryContext<TKernel, TOptions, TSession> = {
 		sessions,
@@ -432,7 +443,8 @@ export function createKernelSessionRegistry<
 		try {
 			await reaped;
 		} finally {
-			if (!kernel.isAlive()) idleReapedKernels.add(kernel);
+			const served = servedKernels.get(sessionKey);
+			if (served && served.id === kernelIds.get(kernel) && !kernel.isAlive()) served.idleReaped = true;
 			if (reapingSessions.get(sessionKey) === reaped) reapingSessions.delete(sessionKey);
 		}
 		// A failed shutdown leaves the kernel running; retry after another idle window.
@@ -492,6 +504,7 @@ export function createKernelSessionRegistry<
 		const pending = [...startingSessions.values()].map(starting => starting.promise);
 		startingSessions.clear();
 		for (const sessionKey of new Set([...idleTimers.keys(), ...idleGenerations.keys()])) forgetIdleState(sessionKey);
+		servedKernels.clear();
 		if (descriptor.clearResetsOnDisposeAll) resettingSessions.clear();
 		const all = [...sessions.entries()];
 		for (const [id, session] of all) {
@@ -521,8 +534,6 @@ export function createKernelSessionRegistry<
 				cwd: session.cwd,
 				reason,
 			});
-			// Intentional disposal: a later replacement is no surprise restart.
-			servedKernels.delete(session);
 			if (!sessions.has(id)) sessions.set(id, session);
 		}
 	}
@@ -584,7 +595,6 @@ export function createKernelSessionRegistry<
 				cwd: session.cwd,
 				reason,
 			});
-			servedKernels.delete(session);
 			if (!sessions.has(session.sessionKey)) sessions.set(session.sessionKey, session);
 		}
 	}
@@ -630,6 +640,7 @@ export function createKernelSessionRegistry<
 		if (inFlight) {
 			await waitForPromiseWithCancellation(inFlight, options, descriptor.cancelledErrorClass);
 		} else if (options.reset) {
+			servedKernels.delete(sessionKey);
 			const resetPromise = resetSession(sessionKey);
 			const settled = resetPromise.then(
 				() => undefined,
@@ -648,12 +659,14 @@ export function createKernelSessionRegistry<
 		if (!isCurrent(session, kernel)) throw new descriptor.cancelledErrorClass(false);
 		throwIfCallerCancelled(options);
 		const claimKernelRestartNotice = (): string | undefined => {
-			const previous = servedKernels.get(session);
-			servedKernels.set(session, kernel);
-			if (previous === undefined || previous === kernel) return undefined;
+			const id = kernelIdOf(kernel);
+			const previous = servedKernels.get(sessionKey);
+			if (previous?.id === id) return undefined;
+			servedKernels.set(sessionKey, { id, idleReaped: false });
+			if (previous === undefined) return undefined;
 			return formatKernelRestartNotice(
 				`${descriptor.languageLabel} kernel`,
-				idleReapedKernels.has(previous) ? descriptor.idleShutdownSetting : undefined,
+				previous.idleReaped ? descriptor.idleShutdownSetting : undefined,
 			);
 		};
 		const runOptions = { ...options, cwd, claimKernelRestartNotice };
