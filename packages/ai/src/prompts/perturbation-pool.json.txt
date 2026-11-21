@@ -17107,6 +17107,36 @@
 				"help://<tool>/<topic>: reference documentation for a tool, linked from its description; help://<tool> lists its topics.",
 				"help://<tool>/<topic>: reference docs of a tool, linked from its description; help://<tool> lists its topics."
 			]
+		},
+		{
+			"source": "- `taskFile`: absolute path or `local://` UTF-8 file, at most 4 MiB; contents become the task, read once at dispatch. Exactly one of `task`/`taskFile`.",
+			"origin": "tools/task.md",
+			"variants": [
+				"- `taskFile`: absolute path or `local://` UTF-8 file, at most 4 MiB; its contents become the task, read once at dispatch. Exactly one of `task`/`taskFile`.",
+				"- `taskFile`: absolute path or `local://` UTF-8 file of at most 4 MiB; the contents become the task, read once at dispatch. Provide exactly one of `task`/`taskFile`.",
+				"- `taskFile`: absolute path or `local://` UTF-8 file, 4 MiB maximum; contents become the task, read a single time at dispatch. Exactly one of `task`/`taskFile` is allowed.",
+				"- `taskFile`: an absolute path or `local://` UTF-8 file, at most 4 MiB; its contents turn into the task, read once at dispatch. Exactly one of `task`/`taskFile`."
+			]
+		},
+		{
+			"source": "  - Outer whitespace is trimmed; interior whitespace is preserved, with line endings normalized to LF in the prompt.",
+			"origin": "tools/task.md",
+			"variants": [
+				"  - Outer whitespace is trimmed; interior whitespace is preserved, and line endings are normalized to LF in the prompt.",
+				"  - Leading and trailing whitespace is trimmed; interior whitespace is preserved, with line endings normalized to LF in the prompt.",
+				"  - Outer whitespace gets trimmed; interior whitespace is kept as is, with line endings normalized to LF in the prompt.",
+				"  - Outer whitespace is trimmed; interior whitespace is preserved, while line endings are normalized to LF in the prompt."
+			]
+		},
+		{
+			"source": "  - Prefer `taskFile` for generated instructions larger than a few KB that must preserve formatting.",
+			"origin": "tools/task.md",
+			"variants": [
+				"  - Prefer `taskFile` for generated instructions larger than a few KB that need to preserve formatting.",
+				"  - Use `taskFile` in preference for generated instructions over a few KB that must preserve formatting.",
+				"  - Prefer `taskFile` when generated instructions run larger than a few KB and must preserve formatting.",
+				"  - Favor `taskFile` for generated instructions larger than a few KB that must keep their formatting."
+			]
 		}
 	]
 }
