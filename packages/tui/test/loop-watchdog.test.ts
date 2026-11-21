@@ -671,11 +671,17 @@ describe("LoopWatchdog stack attribution", () => {
 		wd.stop();
 	});
 
-	test("PI_LOOP_SAMPLER=0 disables the JSC sampler", () => {
+	test("JSC sampler is off by default and enabled only by PI_LOOP_SAMPLER=1|true", () => {
 		const previous = Bun.env.PI_LOOP_SAMPLER;
-		Bun.env.PI_LOOP_SAMPLER = "0";
 		try {
+			delete Bun.env.PI_LOOP_SAMPLER;
 			expect(createJscLoopSampler()).toBeNull();
+			Bun.env.PI_LOOP_SAMPLER = "0";
+			expect(createJscLoopSampler()).toBeNull();
+			Bun.env.PI_LOOP_SAMPLER = "1";
+			expect(createJscLoopSampler()).not.toBeNull();
+			Bun.env.PI_LOOP_SAMPLER = "true";
+			expect(createJscLoopSampler()).not.toBeNull();
 		} finally {
 			if (previous === undefined) delete Bun.env.PI_LOOP_SAMPLER;
 			else Bun.env.PI_LOOP_SAMPLER = previous;
@@ -698,33 +704,30 @@ describe("LoopWatchdog with the JSC sampler", () => {
 		expect(named).toContain("blockLoopInSamplerProbe");
 	});
 
-	test.skipIf(createJscLoopSampler() === null)(
-		"pauses the profiler once the last running watchdog stops",
-		async () => {
-			// The profiler and the count of running samplers are process-wide, and a watchdog
-			// another test file left running would keep it sampling: run in a fresh process.
-			const probe = `${import.meta.dir}/fixtures/loop-watchdog-profiler.ts`;
-			const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", probe, "--lifecycle"], {
-				env: { ...Bun.env, PI_TEST_RUNTIME: "0", PI_LOOP_SAMPLER: "1" },
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 4_000,
-				killSignal: "SIGKILL",
-			});
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-				proc.exited,
-			]);
+	test("pauses the profiler once the last running watchdog stops", async () => {
+		// The profiler and the count of running samplers are process-wide, and a watchdog
+		// another test file left running would keep it sampling: run in a fresh process.
+		const probe = `${import.meta.dir}/fixtures/loop-watchdog-profiler.ts`;
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", probe, "--lifecycle"], {
+			env: { ...Bun.env, PI_TEST_RUNTIME: "0", PI_LOOP_SAMPLER: "1" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 4_000,
+			killSignal: "SIGKILL",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
 
-			expect(exitCode, stderr).toBe(0);
-			expect(JSON.parse(stdout)).toEqual({
-				recordsWhileSecondRuns: true,
-				samplesAfterLastStop: 0,
-				recordsAfterRestart: true,
-			});
-		},
-	);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({
+			recordsWhileSecondRuns: true,
+			samplesAfterLastStop: 0,
+			recordsAfterRestart: true,
+		});
+	});
 });
 
 describe("summarizeBlock", () => {

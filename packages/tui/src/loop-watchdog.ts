@@ -115,7 +115,8 @@ export class LoopWatchdog {
 		if (this.#sampler) {
 			this.#sampler.start();
 			// Samples from before this run would be blamed on its first block.
-			this.#sampler.drain();
+			if (this.#sampler.discard) this.#sampler.discard();
+			else this.#sampler.drain();
 		}
 		this.#armTick();
 	}
@@ -172,8 +173,8 @@ export class LoopWatchdog {
 		// Consume every valid tick, even without a warning, so no phase carries
 		// forward into a later, phase-less block.
 		const phase = takeLoopPhaseAttribution(now);
-		const samples = this.#sampler?.drain();
 		if (blockedMs > this.#thresholdMs) {
+			const samples = this.#sampler?.drain();
 			// Only a late tick needs CPU time: to classify the gap and to log it.
 			const cpuMs = this.#cpuNow() - this.#expectedCpu;
 			if (this.#isSuspension(blockedMs, cpuMs)) {
@@ -195,6 +196,8 @@ export class LoopWatchdog {
 				}
 			}
 		} else {
+			if (this.#sampler?.discard) this.#sampler.discard();
+			else this.#sampler?.drain();
 			this.#wasBlocked = false;
 		}
 		this.#armTick();
