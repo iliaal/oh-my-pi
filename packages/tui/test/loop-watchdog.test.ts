@@ -340,7 +340,7 @@ describe("LoopWatchdog", () => {
 			callbacks.push(cb);
 			return {};
 		};
-		const wd = new LoopWatchdog({ now: () => nowValue, schedule });
+		const wd = new LoopWatchdog({ now: () => nowValue, schedule, sampler: null });
 
 		wd.start(); // arms callbacks[0] under generation 0
 		const stale = callbacks[callbacks.length - 1]!;
@@ -364,7 +364,7 @@ describe("LoopWatchdog", () => {
 			cb = c;
 			return { unref };
 		};
-		const wd = new LoopWatchdog({ now: () => nowValue, schedule });
+		const wd = new LoopWatchdog({ now: () => nowValue, schedule, sampler: null });
 
 		wd.start();
 		expect(unref).toHaveBeenCalledTimes(1); // armed on start
@@ -466,6 +466,7 @@ describe("LoopWatchdog long-block classification", () => {
 				scheduled = cb;
 				return {};
 			},
+			sampler: null,
 			...options,
 		});
 		return {
@@ -554,6 +555,7 @@ function fakeSampler() {
 		start() {
 			starts++;
 		},
+		stop() {},
 		drain() {
 			drains++;
 			const out = pending;
@@ -695,6 +697,34 @@ describe("LoopWatchdog with the JSC sampler", () => {
 		const named = [cause ?? "", ...(top ?? [])].join("\n");
 		expect(named).toContain("blockLoopInSamplerProbe");
 	});
+
+	test.skipIf(createJscLoopSampler() === null)(
+		"pauses the profiler once the last running watchdog stops",
+		async () => {
+			// The profiler and the count of running samplers are process-wide, and a watchdog
+			// another test file left running would keep it sampling: run in a fresh process.
+			const probe = `${import.meta.dir}/fixtures/loop-watchdog-profiler.ts`;
+			const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", probe, "--lifecycle"], {
+				env: { ...Bun.env, PI_TEST_RUNTIME: "0", PI_LOOP_SAMPLER: "1" },
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 4_000,
+				killSignal: "SIGKILL",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout)).toEqual({
+				recordsWhileSecondRuns: true,
+				samplesAfterLastStop: 0,
+				recordsAfterRestart: true,
+			});
+		},
+	);
 });
 
 describe("summarizeBlock", () => {
