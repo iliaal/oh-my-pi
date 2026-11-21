@@ -289,20 +289,20 @@ interface ReadRowCacheEntry {
 	 * null when the row was absent or rejected. Never the multi-MB payload itself.
 	 */
 	meta: CacheRowMeta | null;
-	entry: CacheEntry<Api> | null;
+	/** Weak reference so cached provider catalogs can be reclaimed when no registry retains them. */
+	entryRef: WeakRef<CacheEntry<Api>> | null;
 }
 
 const readRowCache = new Map<string, ReadRowCacheEntry>();
 const READ_ROW_CACHE_MAX = 64;
+const PARSED_PAYLOADS_MAX = 16;
 
 /**
- * Parsed `models` payloads by `models_hash`, shared across database files: a
- * byte-identical payload in another file (a fresh models.db per registry, as in
- * tests) or rewritten unchanged yields the same row objects, so memos tagged on
- * row identity in the registry carry over. Rows are shared and must not be
- * mutated, as with `readRowCache`.
+ * Weak memo of parsed `models` payloads by `models_hash`, shared across
+ * database files while any live registry still holds those rows, without
+ * permanently pinning multi-MB catalogs in production processes.
  */
-const parsedPayloads = new LRUCache<string, Model<Api>[]>({ max: READ_ROW_CACHE_MAX });
+const parsedPayloads = new LRUCache<string, WeakRef<Model<Api>[]>>({ max: PARSED_PAYLOADS_MAX });
 
 function readCacheKey(resolvedPath: string, providerId: string): string {
 	return `${resolvedPath} ${providerId}`;
@@ -395,6 +395,7 @@ function closeSharedDb(): void {
  */
 export function closeModelCache(): void {
 	if (sharedDbPath) invalidateReadPath(sharedDbPath);
+	parsedPayloads.clear();
 	closeSharedDb();
 }
 
@@ -661,13 +662,13 @@ function parseMaterializedModels<TApi extends Api>(serialized: string): Model<TA
 	}
 }
 
-/** {@link parseMaterializedModels}, memoized by the row's `models_hash` (rows without one always parse). */
+/** {@link parseMaterializedModels}, weakly memoized by `models_hash` (rows without one always parse). */
 function parsePayload<TApi extends Api>(serialized: string, hash: string): Model<TApi>[] | null {
 	if (hash === "") return parseMaterializedModels<TApi>(serialized);
-	const cached = parsedPayloads.get(hash);
+	const cached = parsedPayloads.get(hash)?.deref();
 	if (cached !== undefined) return cached as Model<TApi>[];
 	const models = parseMaterializedModels<TApi>(serialized);
-	if (models !== null) parsedPayloads.set(hash, models as Model<Api>[]);
+	if (models !== null) parsedPayloads.set(hash, new WeakRef(models as Model<Api>[]));
 	return models;
 }
 
@@ -697,21 +698,25 @@ export function readModelCache<TApi extends Api>(
 		return runModelCacheDb(resolvedPath, shared, db => {
 			const dataVersion = shared ? dbDataVersion(db) : null;
 			const cached = readRowCache.get(key);
+			const cachedEntry = cached?.entryRef?.deref();
 			if (dataVersion !== null && cached?.dataVersion === dataVersion) {
-				// Freshness is time-relative: recompute per call from the
-				// cached row's updatedAt so a long-lived process goes stale.
-				return withFreshness(cached.entry as CacheEntry<TApi> | null, ttlMs, now);
+				if (cached.entryRef === null) return null;
+				if (cachedEntry !== undefined) {
+					// Freshness is time-relative: recompute per call from the
+					// cached row's updatedAt so a long-lived process goes stale.
+					return withFreshness(cachedEntry as CacheEntry<TApi>, ttlMs, now);
+				}
 			}
 			// Any commit (to any provider's row) bumps data_version. Validate the
 			// memoized parse against the row's scalar columns and payload hash
 			// first; only a changed payload pays for the multi-MB `models` read.
 			let entry: CacheEntry<TApi> | null = null;
 			let meta: CacheRowMeta | null = null;
-			if (cached?.entry && cached.meta) {
+			if (cachedEntry && cached?.meta) {
 				meta = queryRow<CacheRowMeta>(db, SELECT_CACHE_ROW_META, providerId);
 				if (meta && cacheRowsEqual(cached.meta, meta)) {
 					// Payload unchanged; only side-table freshness may have moved.
-					entry = withFreshness(withRowState(cached.entry as CacheEntry<TApi>, meta), ttlMs, now);
+					entry = withFreshness(withRowState(cachedEntry as CacheEntry<TApi>, meta), ttlMs, now);
 				} else {
 					meta = null;
 				}
@@ -727,7 +732,11 @@ export function readModelCache<TApi extends Api>(
 				}
 			}
 			if (readRowCache.size >= READ_ROW_CACHE_MAX) readRowCache.clear();
-			readRowCache.set(key, { dataVersion, meta, entry: entry as CacheEntry<Api> | null });
+			readRowCache.set(key, {
+				dataVersion,
+				meta,
+				entryRef: entry ? new WeakRef(entry as CacheEntry<Api>) : null,
+			});
 			return entry;
 		});
 	} catch {

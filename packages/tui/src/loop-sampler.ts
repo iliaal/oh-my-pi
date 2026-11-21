@@ -35,6 +35,8 @@ export interface LoopSampler {
 	stop(): void;
 	/** Returns the samples taken since the previous drain, oldest first, and forgets them. */
 	drain(): LoopSample[];
+	/** Drops buffered samples without materializing frame objects when no stall occurred. */
+	discard?(): void;
 }
 
 /** What dominated a blocked window, from {@link summarizeBlock}. */
@@ -58,13 +60,15 @@ const TOP_LIMIT = 4;
 let runningSamplers = 0;
 
 /**
- * The bun:jsc-backed sampler, or null when sampling is disabled: by env
- * `PI_LOOP_SAMPLER=0|false`, or because the process runs under `--cpu-prof`,
- * whose profiler and this one would steal each other's samples.
+ * The bun:jsc-backed sampler, or null unless explicitly opted in via
+ * `PI_LOOP_SAMPLER=1|true` (always off under `--cpu-prof`, whose profiler and
+ * this one would steal each other's samples). Keeping the JSC sampling profiler
+ * running continuously faults source/line tables from compiled binaries into
+ * file-backed RSS and retains sampled stack frames in JSC heap.
  */
 export function createJscLoopSampler(): LoopSampler | null {
 	const env = Bun.env.PI_LOOP_SAMPLER;
-	if (env === "0" || env === "false") return null;
+	if (env !== "1" && env !== "true") return null;
 	for (const arg of process.execArgv) {
 		if (arg.startsWith("--cpu-prof")) return null;
 	}
@@ -92,6 +96,9 @@ export function createJscLoopSampler(): LoopSampler | null {
 					line: frame.line,
 				})),
 			}));
+		},
+		discard(): void {
+			samplingProfilerStackTraces();
 		},
 	};
 }

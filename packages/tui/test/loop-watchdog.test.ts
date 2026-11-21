@@ -670,11 +670,17 @@ describe("LoopWatchdog stack attribution", () => {
 		wd.stop();
 	});
 
-	test("PI_LOOP_SAMPLER=0 disables the JSC sampler", () => {
+	test("JSC sampler is off by default and enabled only by PI_LOOP_SAMPLER=1|true", () => {
 		const previous = Bun.env.PI_LOOP_SAMPLER;
-		Bun.env.PI_LOOP_SAMPLER = "0";
 		try {
+			delete Bun.env.PI_LOOP_SAMPLER;
 			expect(createJscLoopSampler()).toBeNull();
+			Bun.env.PI_LOOP_SAMPLER = "0";
+			expect(createJscLoopSampler()).toBeNull();
+			Bun.env.PI_LOOP_SAMPLER = "1";
+			expect(createJscLoopSampler()).not.toBeNull();
+			Bun.env.PI_LOOP_SAMPLER = "true";
+			expect(createJscLoopSampler()).not.toBeNull();
 		} finally {
 			if (previous === undefined) delete Bun.env.PI_LOOP_SAMPLER;
 			else Bun.env.PI_LOOP_SAMPLER = previous;
@@ -692,8 +698,12 @@ function blockLoopInSamplerProbe(ms: number): number {
 	return acc;
 }
 
+const hasCpuProf = process.execArgv.some(arg => arg.startsWith("--cpu-prof"));
+
 describe("LoopWatchdog with the JSC sampler", () => {
-	test.skipIf(createJscLoopSampler() === null)("names the function that blocked the loop", () => {
+	test.skipIf(hasCpuProf)("names the function that blocked the loop when PI_LOOP_SAMPLER=1", () => {
+		const previous = Bun.env.PI_LOOP_SAMPLER;
+		Bun.env.PI_LOOP_SAMPLER = "1";
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		let scheduled: (() => void) | undefined;
 		const wd = new LoopWatchdog({
@@ -710,6 +720,8 @@ describe("LoopWatchdog with the JSC sampler", () => {
 			scheduled?.();
 		} finally {
 			wd.stop();
+			if (previous === undefined) delete Bun.env.PI_LOOP_SAMPLER;
+			else Bun.env.PI_LOOP_SAMPLER = previous;
 		}
 
 		expect(warnSpy).toHaveBeenCalledTimes(1);
@@ -718,60 +730,58 @@ describe("LoopWatchdog with the JSC sampler", () => {
 		expect(named).toContain("blockLoopInSamplerProbe");
 	});
 
-	test.skipIf(createJscLoopSampler() === null)(
-		"pauses the profiler once the last running watchdog stops",
-		async () => {
-			// The profiler and the count of running samplers are process-wide, and a watchdog
-			// another test file left running would keep it sampling: run in a fresh process.
-			const watchdogModule = Bun.resolveSync("@oh-my-pi/pi-tui/loop-watchdog", import.meta.dir);
-			const script = [
-				'import { samplingProfilerStackTraces } from "bun:jsc";',
-				`import { LoopWatchdog } from ${JSON.stringify(watchdogModule)};`,
-				blockLoopInSamplerProbe.toString(),
-				// Bounded, so a profiler that never records fails the test instead of hanging the child.
-				"function recordsWhileBlocking() {",
-				"	for (let i = 0; i < 100; i++) {",
-				"		blockLoopInSamplerProbe(10);",
-				"		if (samplingProfilerStackTraces().traces.length > 0) return true;",
-				"	}",
-				"	return false;",
-				"}",
-				"const schedule = () => ({});",
-				"const first = new LoopWatchdog({ schedule });",
-				"const second = new LoopWatchdog({ schedule });",
-				"first.start();",
-				"second.start();",
-				"first.stop();",
-				"const recordsWhileSecondRuns = recordsWhileBlocking();",
-				"second.stop();",
-				// A sample left in the buffer keeps the functions on its stack from being collected.
-				"blockLoopInSamplerProbe(50);",
-				"const samplesAfterLastStop = samplingProfilerStackTraces().traces.length;",
-				"first.start();",
-				"const recordsAfterRestart = recordsWhileBlocking();",
-				"first.stop();",
-				"process.stdout.write(JSON.stringify({ recordsWhileSecondRuns, samplesAfterLastStop, recordsAfterRestart }));",
-			].join("\n");
-			const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "--eval", script], {
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 4_000,
-				killSignal: "SIGKILL",
-			});
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-				proc.exited,
-			]);
+	test.skipIf(hasCpuProf)("pauses the profiler once the last running watchdog stops", async () => {
+		// The profiler and the count of running samplers are process-wide, and a watchdog
+		// another test file left running would keep it sampling: run in a fresh process.
+		const watchdogModule = Bun.resolveSync("@oh-my-pi/pi-tui/loop-watchdog", import.meta.dir);
+		const script = [
+			'import { samplingProfilerStackTraces } from "bun:jsc";',
+			`import { LoopWatchdog } from ${JSON.stringify(watchdogModule)};`,
+			blockLoopInSamplerProbe.toString(),
+			// Bounded, so a profiler that never records fails the test instead of hanging the child.
+			"function recordsWhileBlocking() {",
+			"	for (let i = 0; i < 100; i++) {",
+			"		blockLoopInSamplerProbe(10);",
+			"		if (samplingProfilerStackTraces().traces.length > 0) return true;",
+			"	}",
+			"	return false;",
+			"}",
+			"const schedule = () => ({});",
+			"const first = new LoopWatchdog({ schedule });",
+			"const second = new LoopWatchdog({ schedule });",
+			"first.start();",
+			"second.start();",
+			"first.stop();",
+			"const recordsWhileSecondRuns = recordsWhileBlocking();",
+			"second.stop();",
+			// A sample left in the buffer keeps the functions on its stack from being collected.
+			"blockLoopInSamplerProbe(50);",
+			"const samplesAfterLastStop = samplingProfilerStackTraces().traces.length;",
+			"first.start();",
+			"const recordsAfterRestart = recordsWhileBlocking();",
+			"first.stop();",
+			"process.stdout.write(JSON.stringify({ recordsWhileSecondRuns, samplesAfterLastStop, recordsAfterRestart }));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "--eval", script], {
+			env: { ...process.env, PI_LOOP_SAMPLER: "1" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 4_000,
+			killSignal: "SIGKILL",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
 
-			expect(exitCode, stderr).toBe(0);
-			expect(JSON.parse(stdout)).toEqual({
-				recordsWhileSecondRuns: true,
-				samplesAfterLastStop: 0,
-				recordsAfterRestart: true,
-			});
-		},
-	);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({
+			recordsWhileSecondRuns: true,
+			samplesAfterLastStop: 0,
+			recordsAfterRestart: true,
+		});
+	});
 });
 
 describe("summarizeBlock", () => {
