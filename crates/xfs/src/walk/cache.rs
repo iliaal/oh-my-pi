@@ -135,7 +135,9 @@ impl Cache {
 			}
 			let freed: i64 = {
 				let mut shard = self.shards[(start + offset) % SHARDS].write();
-				shard.drain().map(|(_, dir)| dir.size).sum()
+				let bytes: i64 = shard.drain().map(|(_, dir)| dir.size).sum();
+				shard.shrink_to_fit();
+				bytes
 			};
 			if freed > 0 {
 				freed_any = true;
@@ -237,7 +239,8 @@ impl Cache {
 			record.children = 0;
 		}
 		let key = abs.as_os_str().as_encoded_bytes();
-		let size = i64::try_from(key.len() + listing.heap_size())
+		let ignore_bytes = ignores.map_or(0, DirIgnores::heap_size);
+		let size = i64::try_from(key.len() + listing.heap_size() + ignore_bytes)
 			.unwrap_or(i64::MAX - ENTRY_OVERHEAD)
 			+ ENTRY_OVERHEAD;
 		self.put(key, CachedDir { stamp, listing, names, ignores: ignores.cloned(), size });

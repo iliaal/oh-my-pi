@@ -179,8 +179,10 @@ impl PieceMemo {
 	}
 }
 
-/// Source of [`RankTable::id`]s; 0 is [`PieceMemo`]'s empty slot.
-static NEXT_TABLE_ID: AtomicU32 = AtomicU32::new(1);
+/// Source of [`RankTable::id`]s; 0 is [`PieceMemo`]'s empty slot, and `1..=15`
+/// are reserved for static built-in vocabularies so idle reload preserves their
+/// memo identity.
+static NEXT_TABLE_ID: AtomicU32 = AtomicU32::new(16);
 
 /// Token bytes → rank map decoded from a UTOK1 blob.
 ///
@@ -221,6 +223,15 @@ impl RankTable {
 	/// ("dead") vocab slots as empty strings to keep rank contiguity, and
 	/// those ranks must never be produced.
 	pub fn parse(zst: &[u8]) -> Self {
+		let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+		Self::parse_with_id(zst, id)
+	}
+
+	/// Like [`Self::parse`], assigning an explicit non-zero [`PieceMemo`]
+	/// table id so idle-evicted built-in vocabularies keep their memo identity
+	/// across reloads.
+	pub(super) fn parse_with_id(zst: &[u8], id: u32) -> Self {
+		debug_assert_ne!(id, 0, "table id 0 is reserved for empty PieceMemo slots");
 		let raw = zstd::decode_all(zst).expect("utoken: zstd decode failed");
 		let mut p = &raw[..];
 		assert_eq!(&p[..6], b"UTOK1\n", "utoken: bad magic");
@@ -258,7 +269,6 @@ impl RankTable {
 			}
 		}
 		assert!(p.is_empty(), "utoken: trailing bytes in UTOK1 blob");
-		let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
 		Self { pairs, short, long, max_token_len, id }
 	}
 

@@ -1,3 +1,5 @@
+import { clearHighlightCache } from "@oh-my-pi/pi-tui/theme/tui-adapters";
+import { clearVisibleWidthCache } from "@oh-my-pi/pi-tui/utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils";
 
 /**
@@ -14,10 +16,12 @@ export interface IdleMemoryTrimmerOptions {
 }
 
 /**
- * Ask Bun/JSC to collect dead allocations asynchronously and shed unused heap
- * capacity and JIT code when the VM is idle.
+ * Release bounded render caches, then ask Bun/JSC to collect dead allocations
+ * asynchronously and shed unused heap capacity and JIT code when idle.
  */
 export function trimRuntimeIdleMemory(): void {
+	clearHighlightCache();
+	clearVisibleWidthCache();
 	if (typeof Bun === "undefined") return;
 	if (typeof Bun.gc === "function") Bun.gc(false);
 	if (typeof Bun.shrink === "function") Bun.shrink();

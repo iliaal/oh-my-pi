@@ -408,6 +408,11 @@ const VISIBLE_WIDTH_CACHE_MAX_LEN = 512;
 const visibleWidthCache = new Map<string, number>();
 let visibleWidthCacheEpoch = widthConfigEpoch;
 
+/** Clear the memoized terminal width cache to reclaim idle JS heap. */
+export function clearVisibleWidthCache(): void {
+	visibleWidthCache.clear();
+}
+
 /**
  * Visible width of a string in terminal columns, excluding ANSI/OSC escapes.
  *

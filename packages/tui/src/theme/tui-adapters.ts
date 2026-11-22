@@ -97,6 +97,14 @@ function highlightCached(code: string, validLang: string | undefined, highlightT
 	return highlighted;
 }
 
+/** Clear cached syntax-highlighted output strings to reclaim idle JS heap. */
+export function clearHighlightCache(): void {
+	highlightCache.clear();
+	highlightCacheTheme = undefined;
+	cachedHighlightColorsFor = undefined;
+	cachedHighlightColors = undefined;
+}
+
 /** Whether {@link highlightCode} colors `lang`; text in any other language comes back unstyled. */
 export function isHighlightLanguage(lang: string | undefined): lang is string {
 	return lang !== undefined && nativeSupportsLanguage(lang);

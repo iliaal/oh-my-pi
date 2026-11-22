@@ -5,7 +5,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-# Owns every linked tree-sitter grammar (17 crates + runtime); the other
+# Owns every linked tree-sitter grammar (18 crates + runtime); the other
 # languages load WebAssembly grammars at runtime (src/language/grammar.rs).
 rust_library(
     name = "ast",

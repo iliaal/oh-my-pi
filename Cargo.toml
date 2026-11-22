@@ -80,6 +80,161 @@ panic = "unwind"
 opt-level = 3
 codegen-units = 1
 
+# Compile bulky non-hot subsystems for code size (`"s"`) to shrink `.text`
+# (`83.75 MiB` at opt-level=3) and cut Linux `fault_around` page-in amplification
+# during shell, git, AST, and desktop operations. Hot search/highlight/tokenize/
+# diff/parse kernels (`omp-natives`, `omp-ast`, `omp-edit`, `omp-diff`, `omp-xfs`,
+# `omp-predict`, `tree-sitter*`, `onig`, `pcre2`, `regex-automata`, `memchr`,
+# `aho-corasick`, `zstd*`, `xn*`, `grep-searcher`, `bstr`, `blake3`) stay at 3.
+[profile.release.package.omp-builtins]
+opt-level = "s"
+[profile.release.package.omp-shell]
+opt-level = "s"
+[profile.release.package.omp-voice]
+opt-level = "s"
+[profile.release.package.tokio]
+opt-level = "s"
+[profile.release.package.jj-lib]
+opt-level = "s"
+[profile.release.package.gix]
+opt-level = "s"
+[profile.release.package.gix-diff]
+opt-level = "s"
+[profile.release.package.gix-status]
+opt-level = "s"
+[profile.release.package.gix-index]
+opt-level = "s"
+[profile.release.package.gix-pack]
+opt-level = "s"
+[profile.release.package.gix-odb]
+opt-level = "s"
+[profile.release.package.gix-config]
+opt-level = "s"
+[profile.release.package.gix-ref]
+opt-level = "s"
+[profile.release.package.gix-object]
+opt-level = "s"
+[profile.release.package.gix-worktree]
+opt-level = "s"
+[profile.release.package.gix-worktree-state]
+opt-level = "s"
+[profile.release.package.gix-dir]
+opt-level = "s"
+[profile.release.package.gix-revwalk]
+opt-level = "s"
+[profile.release.package.gix-merge]
+opt-level = "s"
+[profile.release.package.gix-filter]
+opt-level = "s"
+[profile.release.package.gix-attributes]
+opt-level = "s"
+[profile.release.package.gix-discover]
+opt-level = "s"
+[profile.release.package.pdf-inspector]
+opt-level = "s"
+[profile.release.package.lopdf]
+opt-level = "s"
+[profile.release.package.resvg]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.tiny-skia]
+opt-level = "s"
+[profile.release.package.fontdb]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.read-fonts]
+opt-level = "s"
+[profile.release.package.ttf-parser]
+opt-level = "s"
+[profile.release.package.image]
+opt-level = "s"
+[profile.release.package.image-webp]
+opt-level = "s"
+[profile.release.package.fontdue]
+opt-level = "s"
+[profile.release.package.wasmtime]
+opt-level = "s"
+[profile.release.package.wasmtime-cranelift]
+opt-level = "s"
+[profile.release.package.wasmtime-environ]
+opt-level = "s"
+[profile.release.package.cranelift-codegen]
+opt-level = "s"
+[profile.release.package.cranelift-frontend]
+opt-level = "s"
+[profile.release.package.wasmparser]
+opt-level = "s"
+[profile.release.package.regalloc2]
+opt-level = "s"
+[profile.release.package.zbus]
+opt-level = "s"
+[profile.release.package.zvariant]
+opt-level = "s"
+[profile.release.package.ashpd]
+opt-level = "s"
+[profile.release.package.atspi]
+opt-level = "s"
+[profile.release.package.atspi-proxies]
+opt-level = "s"
+[profile.release.package.atspi-common]
+opt-level = "s"
+[profile.release.package.x11rb]
+opt-level = "s"
+[profile.release.package.x11rb-protocol]
+opt-level = "s"
+[profile.release.package.reis]
+opt-level = "s"
+[profile.release.package.ptts]
+opt-level = "s"
+[profile.release.package.tokenizers]
+opt-level = "s"
+[profile.release.package.webrtc]
+opt-level = "s"
+[profile.release.package.dtls]
+opt-level = "s"
+[profile.release.package.webrtc-ice]
+opt-level = "s"
+[profile.release.package.webrtc-data]
+opt-level = "s"
+[profile.release.package.webrtc-media]
+opt-level = "s"
+[profile.release.package.webrtc-sctp]
+opt-level = "s"
+[profile.release.package.sdp]
+opt-level = "s"
+[profile.release.package.interceptor]
+opt-level = "s"
+[profile.release.package.html-to-markdown-rs]
+opt-level = "s"
+[profile.release.package.html5ever]
+opt-level = "s"
+[profile.release.package.markup5ever]
+opt-level = "s"
+[profile.release.package.icu_collator]
+opt-level = "s"
+[profile.release.package.icu_normalizer]
+opt-level = "s"
+[profile.release.package.icu_properties]
+opt-level = "s"
+[profile.release.package.icu_decimal]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.jaq-core]
+opt-level = "s"
+[profile.release.package.jaq-std]
+opt-level = "s"
+[profile.release.package.jaq-json]
+opt-level = "s"
+[profile.release.package.toml]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+
 [profile.ci]
 inherits = "release"
 lto = "thin"
@@ -91,7 +246,6 @@ strip = "symbols"
 split-debuginfo = "off"
 
 [profile.ci.package."*"]
-opt-level = 3
 codegen-units = 16
 
 [profile.local]
@@ -101,7 +255,6 @@ codegen-units = 16
 incremental = true
 strip = false
 [profile.local.package."*"]
-opt-level = 3
 codegen-units = 16
 
 # `release` codegen with symbols kept for `perf`/`samply`/Instruments. Full
@@ -271,7 +424,7 @@ omp-vfs = { path = "crates/vfs" }
 omp-builtins = { path = "crates/builtins" }
 # Third-party crates of omp's shell engine (`crates/shell/src/bash`),
 # at the versions of the workspace it came from.
-blake3 = { version = "1.8.7", features = ["rayon"] }
+blake3 = "1.8.7"
 bstr = { version = "1.13.1", features = ["serde"] }
 encoding_rs = "0.8.42"
 hashbrown = "0.17.1"
@@ -423,7 +576,8 @@ png = "0.18"
 # crates/natives/src/syntaxes/Markdown.sublime-syntax and preserve its fixes.
 syntect = { version = "5.3", default-features = false, features = [
    "default-syntaxes",
-   "default-themes",
+   "dump-create",
+   "dump-load",
    "regex-onig",
    "yaml-load",
 ] }
@@ -490,6 +644,7 @@ tree-sitter-javascript = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-lua = "0.5"
 tree-sitter-md = "0.5"
+tree-sitter-php = "=0.24.2"
 tree-sitter-python = "0.25"
 tree-sitter-regex = "0.25"
 tree-sitter-ruby = "0.23"

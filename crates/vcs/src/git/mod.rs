@@ -19,11 +19,12 @@ mod patch;
 mod read;
 use std::{
 	path::{Path, PathBuf},
-	sync::OnceLock,
+	sync::Arc,
 };
 
 pub use cli::{COMMAND_TIMEOUT, NETWORK_TIMEOUT, OUTPUT_LIMIT_BYTES, SYNC_TIMEOUT, clone};
 pub use mutate::detach_git_dir;
+pub use open::{GixSlot, release_idle_handles, release_idle_handles_older_than};
 pub use patch::{join_patches, validate_hunk_selections};
 
 use crate::{
@@ -38,9 +39,10 @@ use crate::{
 pub struct GitRepo {
 	info:           GitRepoInfo,
 	/// Lazily opened gitoxide repository. `None` until an operation needs
-	/// object database, index, or config access. Never populated for reftable
-	/// repositories (operations route through the CLI fallback instead).
-	pub(crate) gix: OnceLock<gix::ThreadSafeRepository>,
+	/// object database, index, or config access, or after idle eviction. Never
+	/// populated for reftable repositories (operations route through the CLI
+	/// fallback instead).
+	pub(crate) gix: Arc<GixSlot>,
 }
 
 impl std::fmt::Debug for GitRepo {
@@ -64,7 +66,7 @@ impl GitRepo {
 		let Some(info) = discover_info(dir)? else {
 			return Ok(None);
 		};
-		Ok(Some(Self { info, gix: OnceLock::new() }))
+		Ok(Some(Self { info, gix: Arc::new(GixSlot::new()) }))
 	}
 
 	/// Like [`GitRepo::discover`], but errors with [`Error::NotARepository`]

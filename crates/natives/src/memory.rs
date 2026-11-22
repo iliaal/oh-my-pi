@@ -50,6 +50,33 @@ impl Drop for NativeWork {
 	}
 }
 
+static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Monotonic milliseconds since process start (`>= 1` so `0` unambiguously means
+/// "empty / never used"). Used by per-cache idle TTLs on every warm hit without
+/// taking locks or waking the trimmer thread.
+#[inline]
+pub(crate) fn now_ms() -> u64 {
+	let elapsed = MONOTONIC_EPOCH
+		.get_or_init(std::time::Instant::now)
+		.elapsed()
+		.as_millis();
+	u64::try_from(elapsed).unwrap_or(u64::MAX).saturating_add(1)
+}
+
+/// Report a cold native cache load (`None -> Some`) so the trimmer schedules a
+/// per-cache TTL check once the cache goes quiet, without immediately forcing
+/// a 5s allocator trim on warm-only synchronous calls.
+#[inline]
+#[cfg_attr(
+	not(all(target_os = "linux", target_env = "gnu")),
+	expect(clippy::missing_const_for_fn, reason = "only the glibc build wakes the trimmer")
+)]
+pub(crate) fn cache_loaded() {
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	allocator::cache_loaded();
+}
+
 /// Report memory freed outside a running job, so the trimmer returns its pages
 /// after the next quiet period.
 #[inline]
@@ -111,21 +138,34 @@ impl<T: napi::bindgen_prelude::ToNapiValue> napi::bindgen_prelude::ToNapiValue f
 
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
 mod allocator {
-	use std::time::Duration;
+	use std::time::{Duration, Instant};
 
 	use parking_lot::{Condvar, Mutex, MutexGuard};
 
-	/// Quiet time after the last job before trimming: long enough to skip the
-	/// gaps inside a burst of tool calls, short enough to trim while the agent
-	/// waits on the model or the user.
+	/// Quiet time after the last job before trimming transient buffers and
+	/// returning freed allocator pages.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	const QUIET_PERIOD: Duration = Duration::from_secs(5);
+	/// Per-cache idle TTL for hot reusable native tables (`SYNTAX_SET`, BPE/Jev/
+	/// Claude tokenizers, gitoxide handles). Repeated calls keep `last_used_ms`
+	/// fresh with a single relaxed atomic store, so active highlighting or
+	/// tokenization never reloads synchronously; genuine idleness still evicts.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const HOT_CACHE_IDLE_TTL: Duration = Duration::from_secs(30);
+	/// Idle TTL for pooled wasmtime parser stores (~16 MiB cap each, cheap to recreate).
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const WASM_PARSER_IDLE_TTL: Duration = Duration::from_secs(15);
+	/// Idle TTL for compiled non-native WASM tree-sitter grammars so ordinary
+	/// model waits (10-90s) never trigger repeated Cranelift recompilation.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const WASM_GRAMMAR_IDLE_TTL: Duration = Duration::from_secs(120);
 
-	/// Running jobs and how much finished work the last trim covered.
+	/// Running jobs, finished-work generation, and cold-cache notification bit.
 	struct Activity {
-		running:  usize,
-		finished: u64,
-		trimmed:  u64,
+		running:      usize,
+		finished:     u64,
+		trimmed:      u64,
+		cache_loaded: bool,
 	}
 
 	impl Activity {
@@ -148,7 +188,12 @@ mod allocator {
 	impl Trimmer {
 		const fn new() -> Self {
 			Self {
-				activity: Mutex::new(Activity { running: 0, finished: 0, trimmed: 0 }),
+				activity: Mutex::new(Activity {
+					running:      0,
+					finished:     0,
+					trimmed:      0,
+					cache_loaded: false,
+				}),
 				idle:     Condvar::new(),
 			}
 		}
@@ -169,6 +214,15 @@ mod allocator {
 			self.finish(self.activity.lock());
 		}
 
+		/// Record that an idle-evictable native cache transitioned `None -> Some`.
+		fn cache_loaded(&self) {
+			let mut activity = self.activity.lock();
+			activity.cache_loaded = true;
+			if activity.running == 0 {
+				self.idle.notify_one();
+			}
+		}
+
 		fn finish(&self, mut activity: MutexGuard<'_, Activity>) {
 			activity.finished += 1;
 			if activity.running == 0 {
@@ -176,26 +230,54 @@ mod allocator {
 			}
 		}
 
-		/// Trim after each quiet period that follows finished work; never
-		/// returns.
-		///
-		/// Work that ends during the wait restarts it, and work still running
-		/// when it expires defers the trim until that work ends.
-		fn run(&self, quiet: Duration, mut release: impl FnMut()) -> ! {
+		/// Trim after each quiet period that follows finished work and sweep
+		/// per-cache TTL expiries without waking on active caches; never returns.
+		fn run(
+			&self,
+			quiet: Duration,
+			mut on_work_quiet: impl FnMut() -> Option<Duration>,
+			mut on_cache_sweep: impl FnMut() -> Option<Duration>,
+		) -> ! {
 			let mut activity = self.activity.lock();
+			let mut next_cache_deadline: Option<Instant> = None;
 			loop {
-				let Some(generation) = activity.pending() else {
+				if activity.running > 0 {
 					self.idle.wait(&mut activity);
 					continue;
-				};
-				if !self.idle.wait_for(&mut activity, quiet).timed_out() {
+				}
+				if let Some(generation) = activity.pending() {
+					if !self.idle.wait_for(&mut activity, quiet).timed_out() {
+						continue;
+					}
+					if activity.pending() != Some(generation) {
+						continue;
+					}
+					activity.trimmed = generation;
+					activity.cache_loaded = false;
+					let next_wait = MutexGuard::unlocked(&mut activity, &mut on_work_quiet);
+					next_cache_deadline = next_wait.map(|wait| Instant::now() + wait);
 					continue;
 				}
-				if activity.pending() != Some(generation) {
+				if activity.cache_loaded {
+					activity.cache_loaded = false;
+					let next_wait = MutexGuard::unlocked(&mut activity, &mut on_cache_sweep);
+					next_cache_deadline = next_wait.map(|wait| Instant::now() + wait);
 					continue;
 				}
-				activity.trimmed = generation;
-				MutexGuard::unlocked(&mut activity, &mut release);
+				if let Some(deadline) = next_cache_deadline {
+					let wait = deadline.saturating_duration_since(Instant::now());
+					if !wait.is_zero() && !self.idle.wait_for(&mut activity, wait).timed_out() {
+						continue;
+					}
+					if activity.running > 0 || activity.pending().is_some() {
+						continue;
+					}
+					activity.cache_loaded = false;
+					let next_wait = MutexGuard::unlocked(&mut activity, &mut on_cache_sweep);
+					next_cache_deadline = next_wait.map(|wait| Instant::now() + wait);
+					continue;
+				}
+				self.idle.wait(&mut activity);
 			}
 		}
 	}
@@ -204,19 +286,25 @@ mod allocator {
 	static TRIMMER: Trimmer = Trimmer::new();
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	pub(super) fn begin() {
+	fn ensure_started() {
 		static STARTED: std::sync::Once = std::sync::Once::new();
 		STARTED.call_once(|| {
 			// Without the thread nothing is trimmed; the work itself is
 			// unaffected.
 			// Size the trimmer stack generously enough to drop wasmtime stores,
-			// AST trees, and walk-cache ignore matchers even in debug builds.
+			// AST trees, syntax sets, and walk-cache ignore matchers even in
+			// debug builds.
 			let _ = std::thread::Builder::new()
 				.name("pi-heap-trim".into())
 				.stack_size(512 * 1024)
-				.spawn(|| TRIMMER.run(QUIET_PERIOD, release_unused_pages));
+				.spawn(|| TRIMMER.run(QUIET_PERIOD, release_unused_pages, sweep_expired_caches));
 			napi::bindgen_prelude::set_external_release_hook(super::released);
 		});
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	pub(super) fn begin() {
+		ensure_started();
 		TRIMMER.begin();
 	}
 
@@ -227,7 +315,14 @@ mod allocator {
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	pub(super) fn settled() {
+		ensure_started();
 		TRIMMER.settled();
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	pub(super) fn cache_loaded() {
+		ensure_started();
+		TRIMMER.cache_loaded();
 	}
 
 	/// Idle ceiling retained in the AST parse cache after native work goes
@@ -235,18 +330,41 @@ mod allocator {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	const IDLE_PARSE_CACHE_MAX_ENTRIES: usize = 4;
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	const IDLE_PARSE_CACHE_MAX_BYTES: usize = 4 << 20;
+	const IDLE_PARSE_CACHE_MAX_BYTES: usize = 1 << 20;
 	/// Idle ceiling retained in the directory-walk cache after native work goes
 	/// quiet.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	const IDLE_WALK_CACHE_MAX_BYTES: usize = 4 << 20;
+	const IDLE_WALK_CACHE_MAX_BYTES: usize = 1 << 20;
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	fn release_unused_pages() {
-		// Evict cold native caches before trimming so glibc actually sees freed
-		// top-of-arena pages (especially wasmtime tables from wasm grammars like
-		// PHP).
-		omp_ast::language::grammar::release_idle_wasm_parsers();
+	fn merge_expiry(acc: Option<Duration>, next: Option<Duration>) -> Option<Duration> {
+		match (acc, next) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(a, b) => a.or(b),
+		}
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	fn sweep_caches() -> (bool, Option<Duration>) {
+		let (syntax_rel, syntax_next) =
+			crate::highlight::release_idle_syntax_set_older_than(HOT_CACHE_IDLE_TTL);
+		let (utok_rel, utok_next) =
+			crate::utok::release_idle_tables_older_than(HOT_CACHE_IDLE_TTL);
+		let (git_rel, git_next) = omp_vcs::release_idle_git_handles_older_than(HOT_CACHE_IDLE_TTL);
+		let (wasm_rel, wasm_next) = omp_ast::language::grammar::release_idle_wasm_parsers_with_ttl(
+			WASM_PARSER_IDLE_TTL,
+			WASM_GRAMMAR_IDLE_TTL,
+		);
+		let next = merge_expiry(
+			merge_expiry(syntax_next, utok_next),
+			merge_expiry(git_next, wasm_next),
+		);
+		(syntax_rel || utok_rel || git_rel || wasm_rel, next)
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	fn release_unused_pages() -> Option<Duration> {
+		let (_released, next_expiry) = sweep_caches();
 		omp_ast::parse_cache::trim_parse_cache_idle(
 			IDLE_PARSE_CACHE_MAX_ENTRIES,
 			IDLE_PARSE_CACHE_MAX_BYTES,
@@ -257,19 +375,49 @@ mod allocator {
 		unsafe {
 			libc::malloc_trim(0);
 		}
+		next_expiry
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	fn sweep_expired_caches() -> Option<Duration> {
+		let (released, next_expiry) = sweep_caches();
+		if released {
+			// SAFETY: malloc_trim is thread-safe, accepts any padding size, and
+			// only releases free allocator pages; live allocations remain valid.
+			unsafe {
+				libc::malloc_trim(0);
+			}
+		}
+		next_expiry
 	}
 
 	#[cfg(test)]
 	mod tests {
-		use std::sync::{Arc, mpsc};
+		use std::sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+			mpsc,
+		};
 
 		use super::*;
 
 		/// Run a trimmer on its own thread; the thread outlives the test, parked.
-		fn spawn_trimmer(quiet: Duration, release: impl FnMut() + Send + 'static) -> Arc<Trimmer> {
+		fn spawn_trimmer(
+			quiet: Duration,
+			mut release: impl FnMut() + Send + 'static,
+		) -> Arc<Trimmer> {
 			let trimmer = Arc::new(Trimmer::new());
 			let runner = Arc::clone(&trimmer);
-			std::thread::spawn(move || runner.run(quiet, release));
+			std::thread::spawn(move || {
+				runner.run(
+					quiet,
+					move || {
+						release();
+						None
+					},
+					|| None,
+				)
+			});
 			trimmer
 		}
 
@@ -356,7 +504,55 @@ mod allocator {
 			trimmer.end();
 			trimmed
 				.recv_timeout(Duration::from_secs(10))
-				.expect("trim once the job ends");
+				.expect("trim once that job ends");
+		}
+
+		#[test]
+		fn cache_ttl_keeps_warm_caches_resident_and_evicts_once_idle() {
+			const TTL: Duration = Duration::from_millis(80);
+			let last_used = Arc::new(std::sync::atomic::AtomicU64::new(super::super::now_ms()));
+			let evicted = Arc::new(AtomicUsize::new(0));
+			let (evicted_tx, evicted_rx) = mpsc::channel();
+
+			let last_for_sweep = Arc::clone(&last_used);
+			let evicted_for_sweep = Arc::clone(&evicted);
+			let trimmer = Arc::new(Trimmer::new());
+			let runner = Arc::clone(&trimmer);
+			std::thread::spawn(move || {
+				runner.run(
+					Duration::from_millis(20),
+					|| None,
+					move || {
+						let last = last_for_sweep.load(Ordering::Relaxed);
+						if last == 0 {
+							return None;
+						}
+						let ttl_ms = u64::try_from(TTL.as_millis()).unwrap_or(u64::MAX);
+						let age = super::super::now_ms().saturating_sub(last);
+						if age < ttl_ms {
+							return Some(Duration::from_millis(ttl_ms - age));
+						}
+						last_for_sweep.store(0, Ordering::Relaxed);
+						evicted_for_sweep.fetch_add(1, Ordering::Relaxed);
+						let _ = evicted_tx.send(());
+						None
+					},
+				)
+			});
+
+			trimmer.cache_loaded();
+			// Repeated touches every 30ms keep the cache alive across >2x TTL.
+			for _ in 0..6 {
+				std::thread::sleep(Duration::from_millis(30));
+				last_used.store(super::super::now_ms(), Ordering::Relaxed);
+			}
+			assert_eq!(evicted.load(Ordering::Relaxed), 0, "warm cache must not evict");
+
+			// Stopping touches lets the cache evict once after TTL.
+			evicted_rx
+				.recv_timeout(Duration::from_secs(5))
+				.expect("cache must evict after TTL");
+			assert_eq!(evicted.load(Ordering::Relaxed), 1);
 		}
 	}
 }

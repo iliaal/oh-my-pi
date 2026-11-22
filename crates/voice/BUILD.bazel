@@ -16,6 +16,11 @@ rust_library(
     crate_name = "omp_voice",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = select({
+        # Mirror Cargo.toml `[profile.release.package.omp-voice]` opt-level = "s".
+        "//bazel:opt": ["-Copt-level=s"],
+        "//conditions:default": [],
+    }),
     version = "17.1.5",
     deps = all_crate_deps(normal = True),
 )

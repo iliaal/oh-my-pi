@@ -4995,8 +4995,11 @@ export declare function visibleWidth(text: string, tabWidth: number): number
 export declare function warmBlockParse(options: BlockParseOptions): Promise<undefined>
 
 /**
- * Warm syntax grammars, scope matchers, and the regexes of commonly
- * highlighted languages on the native worker pool.
+ * Warm the bundled syntax set and scope matchers on the native worker pool.
+ *
+ * Per-language Oniguruma regexes compile lazily on the first actual highlight
+ * of each language (and evict on idle) instead of eagerly compiling 7
+ * grammars (~17 MiB RSS, ~128 ms CPU) regardless of the session's languages.
  */
 export declare function warmHighlighter(): Promise<undefined>
 

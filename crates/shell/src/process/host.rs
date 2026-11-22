@@ -74,6 +74,8 @@ impl Extras {
 		if self.runtime.is_none() {
 			self.runtime = tokio::runtime::Builder::new_multi_thread()
 				.worker_threads(2)
+				.max_blocking_threads(8)
+				.thread_keep_alive(std::time::Duration::from_secs(3))
 				.thread_name("pi-shell-extras")
 				.enable_all()
 				.build()

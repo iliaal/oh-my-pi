@@ -74,7 +74,7 @@ fn build_syntax_set() {
 	println!("cargo:rerun-if-changed={}", sources.display());
 	let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set"))
 		.join("syntaxes.packdump");
-	syntect::dumps::dump_to_uncompressed_file(&syntax_set_builder::build_syntax_set(), &output)
+	syntect::dumps::dump_to_file(&syntax_set_builder::build_syntax_set(), &output)
 		.unwrap_or_else(|error| panic!("failed to write {}: {error}", output.display()));
 	println!("cargo:rustc-env=OMP_SYNTAX_SET={}", output.display());
 }

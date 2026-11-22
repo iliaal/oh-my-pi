@@ -513,6 +513,11 @@ fn repo_blocking<T: Send + 'static + ToNapiValue + TypeName>(
 		if ct.heartbeat().is_err() {
 			return Err(omp_vcs::Error::Canceled);
 		}
+		if matches!(repo, omp_vcs::Repo::Jj(_)) {
+			// Ensure Rayon's global pool is bounded before jj-lib enters parallel
+			// work.
+			let _ = omp_shell::rayon_global_pool_available();
+		}
 		catch_panic(tag, || f(&repo))
 	})
 }
@@ -1551,6 +1556,9 @@ fn jj_blocking<T: Send + 'static + ToNapiValue + TypeName>(
 		if ct.heartbeat().is_err() {
 			return Err(omp_vcs::Error::Canceled);
 		}
+		// Ensure Rayon's global pool is bounded before jj-lib enters parallel
+		// work.
+		let _ = omp_shell::rayon_global_pool_available();
 		catch_panic(tag, || f(&ws))
 	})
 }

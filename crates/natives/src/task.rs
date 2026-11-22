@@ -512,6 +512,7 @@ static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 		.thread_name("pi-fs-worker")
 		.worker_threads(workers)
 		.max_blocking_threads(FS_RUNTIME_MAX_BLOCKING_THREADS)
+		.thread_keep_alive(std::time::Duration::from_secs(3))
 		.enable_all()
 		.build()
 		.expect("filesystem runtime")

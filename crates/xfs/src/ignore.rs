@@ -348,6 +348,17 @@ async fn open_exclude(
 }
 
 impl DirIgnores {
+	/// Conservative heap-byte estimate for cache accounting.
+	pub(crate) fn heap_size(&self) -> usize {
+		const RULE_ESTIMATE: usize = std::mem::size_of::<Rule>() + 64;
+		self
+			.files
+			.iter()
+			.flatten()
+			.map(|rules| std::mem::size_of::<Rules>() + rules.rules.capacity() * RULE_ESTIMATE)
+			.sum()
+	}
+
 	/// Reads the `sources` that `names` calls for, relative to the open `dir`;
 	/// `stamped` also records their stamps.
 	pub(crate) async fn load(

@@ -38,6 +38,8 @@ rust_library(
         # unoptimized frames overflow the 2 MiB test-thread stack before its
         # recursion limits hit.
         "//bazel:fastbuild": ["-Copt-level=1"],
+        # Mirror Cargo.toml `[profile.release.package.omp-shell]` opt-level = "s".
+        "//bazel:opt": ["-Copt-level=s"],
         "//conditions:default": [],
     }),
     version = "18.15.0",
@@ -90,6 +92,8 @@ rust_test(
         # unoptimized frames overflow the 2 MiB test-thread stack before its
         # recursion limits hit.
         "//bazel:fastbuild": ["-Copt-level=1"],
+        # Mirror Cargo.toml `[profile.release.package.omp-shell]` opt-level = "s".
+        "//bazel:opt": ["-Copt-level=s"],
         "//conditions:default": [],
     }),
     deps = all_crate_deps(normal_dev = True),

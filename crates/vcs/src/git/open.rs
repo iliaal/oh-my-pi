@@ -6,6 +6,14 @@
 //! user/system config for identity and diff settings. Reftable repositories
 //! must never be opened here — callers route those through [`super::cli`].
 
+use std::{
+	sync::{
+		Arc, Mutex, OnceLock, PoisonError, Weak,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::{Duration, Instant},
+};
+
 use gix::{
 	open::{Options, Permissions, permissions},
 	sec::{Permission, Trust},
@@ -14,9 +22,108 @@ use gix::{
 use super::GitRepo;
 use crate::error::{Error, Result};
 
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_now_ms() -> u64 {
+	let elapsed = MONOTONIC_EPOCH
+		.get_or_init(Instant::now)
+		.elapsed()
+		.as_millis();
+	u64::try_from(elapsed).unwrap_or(u64::MAX).saturating_add(1)
+}
+
+/// Thread-safe gitoxide repository slot with monotonic last-used tracking so
+/// actively queried repositories stay warm across short idle trims.
+pub struct GixSlot {
+	repo:         Mutex<Option<gix::ThreadSafeRepository>>,
+	last_used_ms: AtomicU64,
+}
+
+impl GixSlot {
+	pub(crate) const fn new() -> Self {
+		Self { repo: Mutex::new(None), last_used_ms: AtomicU64::new(0) }
+	}
+}
+
+/// Weak references to live [`GitRepo`] handle slots so idle memory trim can
+/// release cached gitoxide packfile/odb/config caches (~5 MiB per repo)
+/// without invalidating long-lived JS `VcsRepo` wrappers.
+static OPEN_GIX_HANDLES: Mutex<Vec<Weak<GixSlot>>> = Mutex::new(Vec::new());
+
+fn register_handle(slot: &Arc<GixSlot>) {
+	let weak = Arc::downgrade(slot);
+	let mut handles = OPEN_GIX_HANDLES
+		.lock()
+		.unwrap_or_else(PoisonError::into_inner);
+	handles.retain(|existing| existing.strong_count() > 0);
+	if !handles.iter().any(|existing| existing.ptr_eq(&weak)) {
+		handles.push(weak);
+	}
+}
+
+/// Releases every cached gitoxide repository handle unconditionally.
+pub fn release_idle_handles() -> bool {
+	release_idle_handles_older_than(Duration::ZERO).0
+}
+
+/// Releases cached gitoxide repository handles untouched for at least `min_idle`.
+/// Returns `(released_any, next_expiry)` where `next_expiry` is the shortest
+/// remaining wait before another resident handle reaches `min_idle`.
+pub fn release_idle_handles_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
+	let now = monotonic_now_ms();
+	let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);
+	let slots: Vec<Arc<GixSlot>> = {
+		let mut handles = OPEN_GIX_HANDLES
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let mut live = Vec::with_capacity(handles.len());
+		handles.retain(|weak| match weak.upgrade() {
+			Some(slot) => {
+				live.push(slot);
+				true
+			},
+			None => false,
+		});
+		live
+	};
+	let mut dropped = Vec::new();
+	let mut next_expiry_ms: Option<u64> = None;
+	for slot in slots {
+		let last = slot.last_used_ms.load(Ordering::Relaxed);
+		if last == 0 {
+			continue;
+		}
+		let age = now.saturating_sub(last);
+		if age < min_idle_ms {
+			let remaining = min_idle_ms - age;
+			next_expiry_ms = Some(next_expiry_ms.map_or(remaining, |cur| cur.min(remaining)));
+			continue;
+		}
+		let mut guard = slot.repo.lock().unwrap_or_else(PoisonError::into_inner);
+		let current_last = slot.last_used_ms.load(Ordering::Relaxed);
+		if current_last == 0 {
+			continue;
+		}
+		let current_age = monotonic_now_ms().saturating_sub(current_last);
+		if current_age < min_idle_ms {
+			let remaining = min_idle_ms - current_age;
+			next_expiry_ms = Some(next_expiry_ms.map_or(remaining, |cur| cur.min(remaining)));
+			continue;
+		}
+		if let Some(repo) = guard.take() {
+			slot.last_used_ms.store(0, Ordering::Relaxed);
+			dropped.push(repo);
+		}
+	}
+	let released = !dropped.is_empty();
+	drop(dropped);
+	(released, next_expiry_ms.map(Duration::from_millis))
+}
+
 impl GitRepo {
 	/// Thread-local gitoxide repository for this checkout, opening the shared
-	/// thread-safe handle on first use.
+	/// thread-safe handle on first use (or reopening after idle eviction).
 	///
 	/// Errors on reftable repositories: they are unreadable in-process and
 	/// every operation on them must use the CLI fallback instead.
@@ -27,13 +134,45 @@ impl GitRepo {
 				"reftable repository cannot be opened in-process; use the CLI fallback",
 			));
 		}
-		if let Some(repo) = self.gix.get() {
-			return Ok(repo.to_thread_local());
+		{
+			let guard = self
+				.gix
+				.repo
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
+			if let Some(repo) = guard.as_ref() {
+				self.gix
+					.last_used_ms
+					.store(monotonic_now_ms(), Ordering::Relaxed);
+				return Ok(repo.to_thread_local());
+			}
 		}
 		let opened = open_discovered(self)?;
-		// A concurrent open may have won the race; either handle is equivalent.
-		let repo = self.gix.get_or_init(move || opened);
-		Ok(repo.to_thread_local())
+		let (local, discarded) = {
+			let mut guard = self
+				.gix
+				.repo
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
+			// A concurrent open may have won the race; drop the losing handle
+			// outside the lock.
+			if let Some(existing) = guard.as_ref() {
+				self.gix
+					.last_used_ms
+					.store(monotonic_now_ms(), Ordering::Relaxed);
+				(existing.to_thread_local(), Some(opened))
+			} else {
+				let local = opened.to_thread_local();
+				*guard = Some(opened);
+				self.gix
+					.last_used_ms
+					.store(monotonic_now_ms(), Ordering::Relaxed);
+				(local, None)
+			}
+		};
+		drop(discarded);
+		register_handle(&self.gix);
+		Ok(local)
 	}
 
 	/// Freshly opened gitoxide repository, bypassing the cached handle.
@@ -195,5 +334,57 @@ pub(crate) fn load_index_at(
 		.map_err(|err| Error::backend("git read alternate index", err)),
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
 		Err(err) => Err(err.into()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::process::Command;
+
+	use super::*;
+	use crate::types::DiffOptions;
+
+	#[test]
+	fn release_idle_handles_drops_and_reopens_gitoxide_handle() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let git = |args: &[&str]| {
+			let status = Command::new("git")
+				.args(args)
+				.current_dir(dir.path())
+				.status()
+				.expect("run git");
+			assert!(status.success(), "git {args:?} failed");
+		};
+		git(&["init", "-q"]);
+		std::fs::write(dir.path().join("a.txt"), "hello\n").expect("write initial file");
+		git(&["add", "a.txt"]);
+		git(&[
+			"-c",
+			"user.name=Test",
+			"-c",
+			"user.email=test@example.com",
+			"commit",
+			"-q",
+			"-m",
+			"init",
+		]);
+		std::fs::write(dir.path().join("a.txt"), "world\n").expect("modify file");
+
+		let repo = GitRepo::require(dir.path()).expect("discover git repo");
+		let diff_before = repo
+			.diff_text(&DiffOptions::default())
+			.expect("diff before eviction");
+		assert!(diff_before.contains("+world"), "expected diff to show modified line: {diff_before}");
+		assert!(release_idle_handles(), "idle eviction should release populated gix handle");
+		assert!(!release_idle_handles(), "second immediate eviction should be a no-op");
+
+		let diff_after = repo
+			.diff_text(&DiffOptions::default())
+			.expect("diff after eviction");
+		assert_eq!(diff_after, diff_before);
+		assert!(
+			release_idle_handles(),
+			"reopened gix handle should be registered and evictable again"
+		);
 	}
 }

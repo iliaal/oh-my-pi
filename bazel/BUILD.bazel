@@ -8,3 +8,10 @@ config_setting(
     name = "fastbuild",
     values = {"compilation_mode": "fastbuild"},
 )
+
+# `-c opt` (shipping `//:natives-*` addon builds via `bazel/defs.bzl`):
+# selects per-crate size overrides mirroring Cargo.toml's `[profile.release.package.*]`.
+config_setting(
+    name = "opt",
+    values = {"compilation_mode": "opt"},
+)

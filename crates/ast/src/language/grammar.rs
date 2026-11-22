@@ -27,8 +27,23 @@ use std::{
 	error::Error,
 	fmt,
 	path::PathBuf,
-	sync::{Mutex, OnceLock, PoisonError, RwLock},
+	sync::{
+		Mutex, OnceLock, PoisonError, RwLock,
+		atomic::{AtomicBool, AtomicU64, Ordering},
+	},
+	time::{Duration, Instant},
 };
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_now_ms() -> u64 {
+	let elapsed = MONOTONIC_EPOCH
+		.get_or_init(Instant::now)
+		.elapsed()
+		.as_millis();
+	u64::try_from(elapsed).unwrap_or(u64::MAX).saturating_add(1)
+}
 
 #[cfg(feature = "wasm")]
 use anyhow::Context;
@@ -77,7 +92,13 @@ pub struct WasmGrammar {
 	pub sha256:   &'static str,
 	/// Byte size of the module.
 	pub size:     u64,
-	loaded:       OnceLock<Language>,
+	loaded:       RwLock<Option<Language>>,
+	/// True when populated via [`Self::register`] or a test stand-in rather than
+	/// loaded from a `.wasm` file on disk; idle trim leaves registered entries
+	/// intact so tests do not lose stand-in grammars.
+	registered:   AtomicBool,
+	/// Monotonic millisecond timestamp (`>= 1`) of the last load or warm hit.
+	last_used_ms: AtomicU64,
 }
 
 /// Why a wasm grammar is not available.
@@ -132,32 +153,125 @@ const MAX_POOLED_WASM_PARSERS: usize = 2;
 /// A wasm-capable parser and the source bytes its store has parsed so far.
 #[cfg(feature = "wasm")]
 struct WasmParser {
-	parser: Parser,
-	parsed: usize,
+	parser:       Parser,
+	parsed:       usize,
+	last_used_ms: u64,
 }
 
 #[cfg(feature = "wasm")]
 static WASM_PARSERS: Mutex<Vec<WasmParser>> = Mutex::new(Vec::new());
 
-/// Drops every idle pooled wasm parser so its wasmtime store pages can be
-/// returned to the OS. Returns `true` when at least one store was dropped.
+/// Dynamically loaded wasm grammars tracked for idle eviction.
+#[cfg(feature = "wasm")]
+static LOADED_WASM_GRAMMARS: Mutex<Vec<&'static WasmGrammar>> = Mutex::new(Vec::new());
+
+/// Drops every idle pooled wasm parser and dynamically loaded wasm grammar
+/// unconditionally.
+///
+/// Registered test stand-ins stay intact while dynamically loaded modules,
+/// wasmtime stores, and native copies of wasm parse tables are returned to the
+/// OS. Returns `true` when at least one store or grammar was dropped.
 #[cfg(feature = "wasm")]
 pub fn release_idle_wasm_parsers() -> bool {
-	let dropped = {
-		let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
-		if pool.is_empty() {
-			return false;
-		}
-		std::mem::take(&mut *pool)
+	release_idle_wasm_parsers_with_ttl(Duration::ZERO, Duration::ZERO).0
+}
+
+/// Tiered idle eviction for wasm parsers (cheap stores, shorter TTL) and
+/// compiled wasm grammars (expensive Cranelift JIT modules, longer TTL).
+///
+/// Leaves any pooled parser untouched for less than `parser_ttl` and any
+/// loaded grammar untouched for less than `grammar_ttl` resident so ordinary
+/// model waits never trigger wasm recompilation. Returns `(released_any,
+/// next_expiry)`.
+#[cfg(feature = "wasm")]
+pub fn release_idle_wasm_parsers_with_ttl(
+	parser_ttl: Duration,
+	grammar_ttl: Duration,
+) -> (bool, Option<Duration>) {
+	let now = monotonic_now_ms();
+	let parser_ttl_ms = u64::try_from(parser_ttl.as_millis()).unwrap_or(u64::MAX);
+	let grammar_ttl_ms = u64::try_from(grammar_ttl.as_millis()).unwrap_or(u64::MAX);
+	let mut next_expiry_ms: Option<u64> = None;
+	let mut record_expiry = |remaining: u64| {
+		next_expiry_ms = Some(next_expiry_ms.map_or(remaining, |cur| cur.min(remaining)));
 	};
-	drop(dropped);
-	true
+
+	let (dropped_parsers, dropped_languages) = {
+		let _load_guard = LOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut parsers = Vec::new();
+		{
+			let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
+			let mut kept = Vec::with_capacity(pool.len());
+			for parser in pool.drain(..) {
+				let age = now.saturating_sub(parser.last_used_ms);
+				if age >= parser_ttl_ms {
+					parsers.push(parser);
+				} else {
+					record_expiry(parser_ttl_ms - age);
+					kept.push(parser);
+				}
+			}
+			*pool = kept;
+		}
+		let mut languages = Vec::new();
+		{
+			let mut loaded = LOADED_WASM_GRAMMARS
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
+			let mut kept = Vec::with_capacity(loaded.len());
+			for grammar in loaded.drain(..) {
+				if grammar.registered.load(Ordering::Acquire) {
+					continue;
+				}
+				let last = grammar.last_used_ms.load(Ordering::Relaxed);
+				if last == 0 {
+					continue;
+				}
+				let age = now.saturating_sub(last);
+				if age < grammar_ttl_ms {
+					record_expiry(grammar_ttl_ms - age);
+					kept.push(grammar);
+					continue;
+				}
+				let mut slot = grammar
+					.loaded
+					.write()
+					.unwrap_or_else(PoisonError::into_inner);
+				let current_last = grammar.last_used_ms.load(Ordering::Relaxed);
+				let current_age = monotonic_now_ms().saturating_sub(current_last);
+				if current_last != 0 && current_age < grammar_ttl_ms {
+					record_expiry(grammar_ttl_ms - current_age);
+					kept.push(grammar);
+					continue;
+				}
+				grammar.last_used_ms.store(0, Ordering::Relaxed);
+				if let Some(language) = slot.take() {
+					languages.push(language);
+				}
+			}
+			*loaded = kept;
+		}
+		(parsers, languages)
+	};
+	let released = !dropped_parsers.is_empty() || !dropped_languages.is_empty();
+	drop(dropped_parsers);
+	drop(dropped_languages);
+	(released, next_expiry_ms.map(Duration::from_millis))
 }
 
 /// No-op when compiled without wasm grammar support.
 #[cfg(not(feature = "wasm"))]
 pub const fn release_idle_wasm_parsers() -> bool {
 	false
+}
+
+/// No-op when compiled without wasm grammar support.
+#[cfg(not(feature = "wasm"))]
+pub const fn release_idle_wasm_parsers_with_ttl(
+	_parser_ttl: Duration,
+	_grammar_ttl: Duration,
+) -> (bool, Option<Duration>) {
+	(false, None)
 }
 
 /// Sets the directory wasm grammars are read from (`<dir>/<file>`).
@@ -180,31 +294,55 @@ impl WasmGrammar {
 		sha256: &'static str,
 		size: u64,
 	) -> Self {
-		Self { language, symbol, file, sha256, size, loaded: OnceLock::new() }
+		Self {
+			language,
+			symbol,
+			file,
+			sha256,
+			size,
+			loaded: RwLock::new(None),
+			registered: AtomicBool::new(false),
+			last_used_ms: AtomicU64::new(0),
+		}
 	}
 
 	/// Whether [`Self::load`] can succeed without a download.
 	pub fn is_installed(&self) -> bool {
-		self.loaded.get().is_some() || module_path(self.file).is_some()
+		let loaded = {
+			let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+			guard.is_some()
+		};
+		loaded || module_path(self.file).is_some()
 	}
 
-	/// The grammar's language, loading the module on first use.
+	/// The grammar's language, loading the module on first use (or reloading
+	/// lazily after idle eviction).
 	///
 	/// # Errors
 	/// [`GrammarError::NotInstalled`] when no grammar directory is set or the
 	/// module is not in it; [`GrammarError::Invalid`] when the module cannot be
 	/// read or loaded.
-	pub fn load(&self) -> Result<Language, GrammarError> {
-		if let Some(language) = self.loaded.get() {
-			return Ok(language.clone());
+	pub fn load(&'static self) -> Result<Language, GrammarError> {
+		{
+			let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+			if let Some(language) = guard.as_ref() {
+				self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+				return Ok(language.clone());
+			}
 		}
 		#[cfg(test)]
 		if let Some(language) = test_stand_in(self.language) {
-			return Ok(self.loaded.get_or_init(|| language).clone());
+			let mut guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+			self.registered.store(true, Ordering::Release);
+			return Ok(guard.get_or_insert(language).clone());
 		}
 		let _guard = LOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-		if let Some(language) = self.loaded.get() {
-			return Ok(language.clone());
+		{
+			let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+			if let Some(language) = guard.as_ref() {
+				self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+				return Ok(language.clone());
+			}
 		}
 		let path =
 			module_path(self.file).ok_or(GrammarError::NotInstalled { language: self.language })?;
@@ -217,7 +355,30 @@ impl WasmGrammar {
 			let language = store
 				.load_language(self.symbol, &bytes)
 				.map_err(|err| invalid(err.to_string()))?;
-			Ok(self.loaded.get_or_init(|| language).clone())
+			let (chosen, discarded) = {
+				let mut guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+				if let Some(existing) = guard.as_ref() {
+					self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+					(existing.clone(), Some(language))
+				} else {
+					*guard = Some(language.clone());
+					self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+					(language, None)
+				}
+			};
+			if discarded.is_some() {
+				drop(discarded);
+				return Ok(chosen);
+			}
+			{
+				let mut tracked = LOADED_WASM_GRAMMARS
+					.lock()
+					.unwrap_or_else(PoisonError::into_inner);
+				if !tracked.iter().any(|&existing| std::ptr::eq(existing, self)) {
+					tracked.push(self);
+				}
+			}
+			Ok(chosen)
 		}
 		#[cfg(not(feature = "wasm"))]
 		{
@@ -230,7 +391,14 @@ impl WasmGrammar {
 	/// register the natively compiled grammar crates this way. Returns `false`
 	/// when the grammar was already loaded.
 	pub fn register(&self, language: Language) -> bool {
-		self.loaded.set(language).is_ok()
+		let _load_guard = LOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+		if guard.is_some() {
+			return false;
+		}
+		self.registered.store(true, Ordering::Release);
+		*guard = Some(language);
+		true
 	}
 }
 
@@ -285,11 +453,12 @@ fn parse_wasm(language: &Language, source: &str, old_tree: Option<&Tree>) -> Res
 	} else {
 		let mut parser = Parser::new();
 		parser.set_wasm_store(WasmStore::new(&ENGINE).context("creating a wasm store")?)?;
-		WasmParser { parser, parsed: 0 }
+		WasmParser { parser, parsed: 0, last_used_ms: monotonic_now_ms() }
 	};
 	wasm.parser.set_language(language)?;
 	let tree = wasm.parser.parse(source, old_tree);
 	wasm.parsed += source.len();
+	wasm.last_used_ms = monotonic_now_ms();
 	if wasm.parsed < WASM_STORE_BYTE_BUDGET {
 		let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
 		if pool.len() < MAX_POOLED_WASM_PARSERS {
@@ -368,7 +537,120 @@ mod tests {
 			.collect();
 		assert_eq!(matches, ["mode = fast\n"]);
 
+		// Idle release drops the dynamically loaded wasm language; parsing a
+		// fresh snippet (missing `parse_cache`) reloads the grammar lazily from
+		// disk.
+		assert!(release_idle_wasm_parsers(), "idle release should drop loaded wasm grammar");
+		assert!(!release_idle_wasm_parsers(), "second immediate release should be a no-op");
+		let reloaded = summarize_code(SummaryOptions {
+			code:               "[reload]\nkey = value\n".to_owned(),
+			lang:               Some("ini".to_owned()),
+			path:               None,
+			min_body_lines:     None,
+			min_comment_lines:  None,
+			unfold_until_lines: None,
+			unfold_limit_lines: None,
+		})
+		.expect("reloaded summary succeeds");
+		assert!(reloaded.parsed, "wasm grammar should reload lazily after idle eviction");
+		assert!(release_idle_wasm_parsers(), "reloaded wasm grammar should evict again");
+
 		std::fs::remove_dir_all(dir).ok();
+	}
+
+	#[test]
+	fn php_parses_natively_without_wasm_grammar() {
+		assert!(SupportLang::Php.wasm_grammar().is_none(), "PHP should be natively linked");
+		let summary = summarize_code(SummaryOptions {
+			code:               "<?php\nnamespace App\\Billing;\nclass Processor {\n    public \
+			                     function charge(int $a): int {\n        $x = $a + 1;\n        \
+			                     return $x * 2;\n    }\n}\n"
+				.to_owned(),
+			lang:               Some("php".to_owned()),
+			path:               None,
+			min_body_lines:     Some(1),
+			min_comment_lines:  None,
+			unfold_until_lines: None,
+			unfold_limit_lines: None,
+		})
+		.expect("native PHP summary succeeds");
+		assert!(summary.parsed, "native PHP grammar must parse PHP code without a wasm dir");
+		assert_eq!(summary.language.as_deref(), Some("php"));
+		assert!(summary.elided, "native PHP summary should fold the method body");
+	}
+
+	#[test]
+	fn registered_wasm_stand_in_survives_idle_eviction() {
+		let _guard = TEST_POOL_LOCK
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let stand_in: &'static WasmGrammar = Box::leak(Box::new(WasmGrammar::new(
+			"test-registered",
+			"test_registered",
+			"nonexistent-test-registered.wasm",
+			"0000",
+			0,
+		)));
+		assert!(stand_in.register(tree_sitter_ruby::LANGUAGE.into()));
+		assert!(!stand_in.register(tree_sitter_ruby::LANGUAGE.into()));
+		let _ = release_idle_wasm_parsers();
+		assert!(stand_in.is_installed(), "registered stand-in must survive idle eviction");
+		assert!(stand_in.load().is_ok(), "registered stand-in must remain loadable after eviction");
+	}
+
+	#[test]
+	fn tiered_ttl_keeps_warm_wasm_grammar_resident_while_dropping_parser_store() {
+		let _guard = TEST_POOL_LOCK
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let _ = release_idle_wasm_parsers();
+		let dir = std::env::temp_dir().join(format!("pi-ast-ttl-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).expect("create grammar dir");
+		let wasm_path = dir.join("test-ttl-ini.wasm");
+		std::fs::write(&wasm_path, INI_WASM).expect("write wasm");
+		set_grammar_dir(dir.clone());
+		let grammar: &'static WasmGrammar = Box::leak(Box::new(WasmGrammar::new(
+			"test-ttl-ini",
+			INI.symbol,
+			"test-ttl-ini.wasm",
+			"0000",
+			INI_WASM.len() as u64,
+		)));
+
+		let language = grammar.load().expect("load wasm grammar");
+		let tree = parse(&language, SOURCE, None)
+			.expect("parse runs")
+			.expect("tree");
+		assert!(!tree.root_node().has_error());
+
+		// Short parser TTL drops the pooled WasmStore while the long grammar TTL
+		// keeps the compiled WasmGrammar resident across ordinary model waits.
+		let (released, next_expiry) =
+			release_idle_wasm_parsers_with_ttl(Duration::ZERO, Duration::from_secs(120));
+		assert!(released, "pooled parser store should drop at parser_ttl=0");
+		assert!(next_expiry.is_some(), "warm grammar should schedule a future expiry");
+		assert!(
+			grammar
+				.loaded
+				.read()
+				.unwrap_or_else(PoisonError::into_inner)
+				.is_some(),
+			"warm wasm grammar must stay loaded across short sweeps"
+		);
+
+		// Once grammar_ttl elapses, the compiled grammar evicts cleanly.
+		let (released_all, next_after) =
+			release_idle_wasm_parsers_with_ttl(Duration::ZERO, Duration::ZERO);
+		assert!(released_all, "idle wasm grammar should evict once grammar_ttl elapses");
+		assert!(next_after.is_none());
+		assert!(
+			grammar
+				.loaded
+				.read()
+				.unwrap_or_else(PoisonError::into_inner)
+				.is_none()
+		);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	/// Languages instantiated in the pooled wasm store, read without replacing

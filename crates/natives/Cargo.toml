@@ -63,7 +63,9 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
-syntect.workspace = true
+# Runtime only deserializes the precompiled syntax packdump; `default-syntaxes`
+# and `yaml-load` stay confined to `[build-dependencies]` and `[dev-dependencies]`.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "dump-load", "regex-onig"] }
 tokio.workspace = true
 tokio-util.workspace = true
 xutf.workspace = true
@@ -110,6 +112,7 @@ winreg.workspace = true
 [dev-dependencies]
 fancy-regex.workspace = true # utok scanner differential oracle
 shlex.workspace = true
+syntect.workspace = true # highlight::tests rebuilds the syntax set from YAML sources
 tempfile.workspace = true
 tiktoken-rs.workspace = true # utok openai differential oracle
 xkeysym = "=0.2.1"

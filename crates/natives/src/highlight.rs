@@ -8,11 +8,16 @@
 use std::{
 	cell::RefCell,
 	collections::{HashMap, HashSet},
-	sync::LazyLock,
+	sync::{
+		Arc, LazyLock,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::Duration,
 };
 
 use napi::{JsString, Result};
 use napi_derive::napi;
+use parking_lot::RwLock;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
@@ -28,11 +33,80 @@ use crate::{
 /// 255;255;255m`, 42 bytes — which the 47 usable bytes cover.
 pub type Color = InlineStr<48>;
 
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
-	syntect::dumps::from_uncompressed_data(include_bytes!(env!("OMP_SYNTAX_SET")))
-		.expect("bundled syntax set should match the syntect build")
-});
+/// Idle-evictable syntax set. Syntect lazily compiles Oniguruma regexes into
+/// the `SyntaxSet` on first parse (~2–6 MiB per language, ~17 MiB across common
+/// languages). Holding an `Arc` behind a `RwLock` lets active highlighters and
+/// [`HighlightStream`]s keep their reference while idle trim drops the global
+/// slot so `malloc_trim(0)` returns those pages to the OS.
+static SYNTAX_SET: RwLock<Option<Arc<SyntaxSet>>> = RwLock::new(None);
+static SYNTAX_LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
 static SCOPE_MATCHERS: LazyLock<ScopeMatchers> = LazyLock::new(ScopeMatchers::new);
+
+fn syntax_set() -> Arc<SyntaxSet> {
+	{
+		let guard = SYNTAX_SET.read();
+		if let Some(ss) = guard.as_ref() {
+			SYNTAX_LAST_USED_MS.store(crate::memory::now_ms(), Ordering::Relaxed);
+			return Arc::clone(ss);
+		}
+	}
+	let (loaded, freshly_loaded) = {
+		let mut slot = SYNTAX_SET.write();
+		if let Some(ss) = slot.as_ref() {
+			SYNTAX_LAST_USED_MS.store(crate::memory::now_ms(), Ordering::Relaxed);
+			(Arc::clone(ss), false)
+		} else {
+			let ss: Arc<SyntaxSet> =
+				Arc::new(syntect::dumps::from_binary(include_bytes!(env!("OMP_SYNTAX_SET"))));
+			*slot = Some(Arc::clone(&ss));
+			SYNTAX_LAST_USED_MS.store(crate::memory::now_ms(), Ordering::Relaxed);
+			(ss, true)
+		}
+	};
+	if freshly_loaded {
+		// Notify the idle trimmer on cold load so the syntax set evicts after
+		// its per-cache idle TTL once highlighting goes quiet.
+		crate::memory::cache_loaded();
+	}
+	loaded
+}
+
+/// Drops the globally cached [`SyntaxSet`] unconditionally (for tests and immediate flushes).
+#[cfg(test)]
+pub(crate) fn release_idle_syntax_set() -> bool {
+	release_idle_syntax_set_older_than(Duration::ZERO).0
+}
+
+/// Drops the globally cached [`SyntaxSet`] (and all lazily compiled Oniguruma
+/// regexes inside it) only if untouched for at least `min_idle`. Returns
+/// `(released, next_expiry)`.
+pub(crate) fn release_idle_syntax_set_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
+	let last = SYNTAX_LAST_USED_MS.load(Ordering::Relaxed);
+	if last == 0 {
+		return (false, None);
+	}
+	let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);
+	let age = crate::memory::now_ms().saturating_sub(last);
+	if age < min_idle_ms {
+		return (false, Some(Duration::from_millis(min_idle_ms - age)));
+	}
+	let dropped = {
+		let mut slot = SYNTAX_SET.write();
+		let current_last = SYNTAX_LAST_USED_MS.load(Ordering::Relaxed);
+		if current_last == 0 {
+			return (false, None);
+		}
+		let current_age = crate::memory::now_ms().saturating_sub(current_last);
+		if current_age < min_idle_ms {
+			return (false, Some(Duration::from_millis(min_idle_ms - current_age)));
+		}
+		SYNTAX_LAST_USED_MS.store(0, Ordering::Relaxed);
+		slot.take()
+	};
+	let released = dropped.is_some();
+	drop(dropped);
+	(released, None)
+}
 
 // Thread-local cache for scope -> color index lookups
 thread_local! {
@@ -422,15 +496,15 @@ fn highlight_code_impl(code: &str, lang: Option<&str>, colors: &HighlightColors)
 	let Some(lang) = lang else {
 		return code.to_owned();
 	};
-	let ss = &*SYNTAX_SET;
-	let Some(syntax) = find_syntax(ss, lang) else {
+	let ss = syntax_set();
+	let Some(syntax) = find_syntax(&ss, lang) else {
 		return code.to_owned();
 	};
 
 	let mut parse_state = ParseState::new(syntax);
 	let mut scope_stack = ScopeStack::new();
 	let mut result = String::with_capacity(code.len() * 2);
-	highlight_into(code, ss, &mut parse_state, &mut scope_stack, &palette(colors), &mut result);
+	highlight_into(code, &ss, &mut parse_state, &mut scope_stack, &palette(colors), &mut result);
 	result
 }
 
@@ -496,6 +570,7 @@ fn highlight_into(
 }
 
 /// Shared TypeScript warm source; a macro so `concat!` can extend it for TSX.
+#[cfg(test)]
 macro_rules! warm_typescript {
 	() => {
 		r#"import { readFile } from "node:fs/promises";
@@ -529,14 +604,8 @@ function f(this: void, x?: number, cb: (e: Error) => void = () => {}): asserts x
 	};
 }
 
-/// Representative sources parsed by [`warm_highlighter`].
-///
-/// syntect compiles each pattern's regex lazily, the first time the parser
-/// enters that pattern's context. For the large TypeScript/TSX grammars that
-/// first parse costs ~250ms, paid on the JS thread by whichever render first
-/// shows such a block. Parsing constructs that enter the common contexts
-/// moves that compilation to the worker pool; compiled regexes live in the
-/// shared syntax set, so later parses on any thread reuse them.
+/// Representative sources covering common grammars in unit tests.
+#[cfg(test)]
 const WARM_SNIPPETS: &[(&str, &str)] = &[
 	("ts", warm_typescript!()),
 	(
@@ -617,28 +686,16 @@ const x = 1;
 	),
 ];
 
-/// Warm syntax grammars, scope matchers, and the regexes of commonly
-/// highlighted languages on the native worker pool.
+/// Warm the bundled syntax set and scope matchers on the native worker pool.
+///
+/// Per-language Oniguruma regexes compile lazily on the first actual highlight
+/// of each language (and evict on idle) instead of eagerly compiling 7
+/// grammars (~17 MiB RSS, ~128 ms CPU) regardless of the session's languages.
 #[napi]
 pub fn warm_highlighter() -> task::Promise<()> {
 	task::blocking("highlight.warm", (), move |_| {
-		let ss = &*SYNTAX_SET;
+		let _ = syntax_set();
 		LazyLock::force(&SCOPE_MATCHERS);
-		let warm = |&(lang, code): &(&str, &str)| {
-			let Some(syntax) = find_syntax(ss, lang) else {
-				return;
-			};
-			let mut parse_state = ParseState::new(syntax);
-			for line in syntect::util::LinesWithEndings::from(code) {
-				if parse_state.parse_line(line, ss).is_err() {
-					break;
-				}
-			}
-		};
-		// Already running off the JS thread on libuv; warming the 7 small
-		// snippets sequentially avoids spawning the global Rayon pool at TUI
-		// startup.
-		WARM_SNIPPETS.iter().for_each(warm);
 		Ok(())
 	})
 }
@@ -652,8 +709,20 @@ pub fn warm_highlighter() -> task::Promise<()> {
 /// echoes input unchanged.
 #[napi]
 pub struct HighlightStream {
-	state:  Option<(ParseState, ScopeStack)>,
+	state:  Option<(Arc<SyntaxSet>, ParseState, ScopeStack)>,
 	colors: HighlightColors,
+}
+
+impl Drop for HighlightStream {
+	fn drop(&mut self) {
+		// Drop the retained `Arc<SyntaxSet>` before signaling idle trim so a
+		// stream that outlived an earlier trim still releases its compiled
+		// Oniguruma regexes back to the allocator.
+		if let Some(state) = self.state.take() {
+			drop(state);
+			crate::memory::released();
+		}
+	}
 }
 
 #[napi]
@@ -662,10 +731,12 @@ impl HighlightStream {
 	#[napi(constructor)]
 	pub fn new(lang: Option<JsString>, colors: HighlightColors) -> Result<Self> {
 		let lang = lang.map(js::utf8).transpose()?;
-		let state = lang
-			.as_deref()
-			.and_then(|l| find_syntax(&SYNTAX_SET, l))
-			.map(|syntax| (ParseState::new(syntax), ScopeStack::new()));
+		let state = lang.as_deref().and_then(|l| {
+			let ss = syntax_set();
+			let syntax = find_syntax(&ss, l)?;
+			let parse_state = ParseState::new(syntax);
+			Some((ss, parse_state, ScopeStack::new()))
+		});
 		Ok(Self { state, colors })
 	}
 
@@ -679,18 +750,11 @@ impl HighlightStream {
 	#[napi]
 	pub fn push(&mut self, chunk: JsString) -> Result<String> {
 		let chunk = js::utf8(chunk)?;
-		let Some((parse_state, scope_stack)) = self.state.as_mut() else {
+		let Some((ss, parse_state, scope_stack)) = self.state.as_mut() else {
 			return Ok(chunk.to_owned());
 		};
 		let mut result = String::with_capacity(chunk.len() * 2);
-		highlight_into(
-			&chunk,
-			&SYNTAX_SET,
-			parse_state,
-			scope_stack,
-			&palette(&self.colors),
-			&mut result,
-		);
+		highlight_into(&chunk, ss, parse_state, scope_stack, &palette(&self.colors), &mut result);
 		Ok(result)
 	}
 }
@@ -703,13 +767,19 @@ pub fn supports_language(lang: JsString) -> Result<bool> {
 }
 
 fn supports_language_impl(lang: &str) -> bool {
-	find_syntax(&SYNTAX_SET, lang).is_some()
+	// Every alias in `LANG_ALIASES` is test-verified against the bundled syntax
+	// set (`every_alias_resolves_to_its_target`), so common checks avoid forcing
+	// `SYNTAX_SET` deserialization before any highlighting actually occurs.
+	if find_alias(lang).is_some() {
+		return true;
+	}
+	find_syntax(&syntax_set(), lang).is_some()
 }
 
 /// Get list of supported languages.
 #[napi]
 pub fn get_supported_languages() -> Vec<String> {
-	let ss = &*SYNTAX_SET;
+	let ss = syntax_set();
 	let mut seen = HashSet::new();
 	ss.syntaxes()
 		.iter()
@@ -800,9 +870,9 @@ mod tests {
 	/// first-render stall.
 	#[test]
 	fn warm_snippet_languages_resolve() {
-		let ss = &*SYNTAX_SET;
+		let ss = syntax_set();
 		for (lang, _) in WARM_SNIPPETS {
-			assert!(find_syntax(ss, lang).is_some(), "warm snippet language {lang} has no syntax");
+			assert!(find_syntax(&ss, lang).is_some(), "warm snippet language {lang} has no syntax");
 		}
 	}
 
@@ -813,7 +883,7 @@ mod tests {
 	/// Ruby Haml).
 	#[test]
 	fn every_alias_resolves_to_its_target() {
-		let ss = &*SYNTAX_SET;
+		let ss = syntax_set();
 		let wrong: Vec<_> = LANG_ALIASES
 			.iter()
 			.flat_map(|(aliases, target)| aliases.iter().map(move |alias| (*alias, *target)))
@@ -822,7 +892,7 @@ mod tests {
 					.find_syntax_by_name(target)
 					.or_else(|| ss.find_syntax_by_token(target))
 					.map(|syntax| syntax.name.as_str());
-				let found = find_syntax(ss, alias).map(|syntax| syntax.name.as_str());
+				let found = find_syntax(&ss, alias).map(|syntax| syntax.name.as_str());
 				(want.is_none() || found != want).then_some((alias, target, found))
 			})
 			.collect();
@@ -836,7 +906,7 @@ mod tests {
 	/// failed line renders unhighlighted.
 	#[test]
 	fn vendored_grammars_parse() {
-		let ss = &*SYNTAX_SET;
+		let ss = syntax_set();
 		for (lang, code) in [
 			("toml", "[a.b]\nk = \"v\" # c\n"),
 			("dockerfile", "FROM rust:1 AS build\nRUN cargo build\n"),
@@ -854,10 +924,10 @@ mod tests {
 			("swift", "func f() -> Int { return \"\\(1)\".count }\n"),
 			("ex", "defmodule M do\n  def f(x), do: ~r/a+/\nend\n"),
 		] {
-			let syntax = find_syntax(ss, lang).unwrap_or_else(|| panic!("{lang}"));
+			let syntax = find_syntax(&ss, lang).unwrap_or_else(|| panic!("{lang}"));
 			let mut parse_state = ParseState::new(syntax);
 			for line in syntect::util::LinesWithEndings::from(code) {
-				assert!(parse_state.parse_line(line, ss).is_ok(), "{lang}: {line:?}");
+				assert!(parse_state.parse_line(line, &ss).is_ok(), "{lang}: {line:?}");
 			}
 		}
 	}
@@ -880,16 +950,26 @@ mod tests {
 		let code = "def f():\n\t\"\"\"doc\n\tstring\"\"\"\n\treturn 1\n";
 		let whole = highlight_code_impl(code, Some("python"), &colors);
 
-		let ss = &*SYNTAX_SET;
-		let syntax = find_syntax(ss, "python").unwrap();
+		let ss = syntax_set();
+		let syntax = find_syntax(&ss, "python").unwrap();
 		let mut parse_state = ParseState::new(syntax);
 		let mut scope_stack = ScopeStack::new();
 		let pal = palette(&colors);
 		let mut chunked = String::new();
 		for chunk in ["def f():\n", "\t\"\"\"doc\n\tstring\"\"\"\n", "\treturn 1\n"] {
-			highlight_into(chunk, ss, &mut parse_state, &mut scope_stack, &pal, &mut chunked);
+			highlight_into(chunk, &ss, &mut parse_state, &mut scope_stack, &pal, &mut chunked);
 		}
 		assert_eq!(chunked, whole);
+	}
+
+	#[test]
+	fn idle_eviction_releases_syntax_set_and_preserves_highlighting() {
+		let colors = test_colors();
+		let code = "<?php\nfunction add(int $a, int $b): int { return $a + $b; }\n";
+		let before = highlight_code_impl(code, Some("php"), &colors);
+		assert!(release_idle_syntax_set(), "loaded syntax set should evict on idle");
+		let after = highlight_code_impl(code, Some("php"), &colors);
+		assert_eq!(after, before);
 	}
 
 	/// Regression (#15008): `pwsh` fences resolve to PowerShell and keep their

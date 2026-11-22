@@ -61,6 +61,9 @@ fn tts_error(context: &str, error: impl std::fmt::Display) -> Error {
 }
 
 fn load_model(model_dir: &str) -> Result<PhononTts> {
+	// Ensure Rayon's process-global pool is bounded before ptts/tokenizers/xn
+	// enters parallel iterators.
+	let _ = omp_shell::rayon_global_pool_available();
 	let checkpoint =
 		Checkpoint::resolve(model_dir, ResolveOptions { quant: Quant::Q80, weights: None })
 			.map_err(|error| tts_error("resolve Phonon checkpoint", error))?;

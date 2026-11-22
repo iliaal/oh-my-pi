@@ -36,6 +36,9 @@ pub fn pdf_to_markdown(input: Uint8Array) -> task::Promise<PdfMarkdownResult> {
 }
 
 fn convert_pdf(input: &[u8]) -> Result<PdfMarkdownResult> {
+	// Ensure Rayon's process-global pool is bounded before pdf-inspector/lopdf
+	// enters parallel iterators.
+	let _ = omp_shell::rayon_global_pool_available();
 	let options = PdfOptions::new()
 		.markdown(MarkdownOptions { include_page_numbers: true, ..Default::default() });
 	let converted = process_pdf_mem_with_options(input, options)

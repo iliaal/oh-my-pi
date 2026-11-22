@@ -14,7 +14,7 @@ workspace = true
 default = ["wasm"]
 # Grammars outside the linked set load as WebAssembly (src/language/grammar.rs).
 # Pulls wasmtime + cranelift (and cmake at build time); off, such grammars report
-# `GrammarError::Invalid` and the 17 linked grammars work unchanged.
+# `GrammarError::Invalid` and the 18 linked grammars work unchanged.
 wasm = ["tree-sitter/wasm", "dep:semver"]
 
 [dependencies]
@@ -41,6 +41,7 @@ tree-sitter-java.workspace = true
 tree-sitter-javascript.workspace = true
 tree-sitter-json.workspace = true
 tree-sitter-md.workspace = true
+tree-sitter-php.workspace = true
 tree-sitter-python.workspace = true
 tree-sitter-regex.workspace = true
 tree-sitter-rust.workspace = true

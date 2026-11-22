@@ -97,6 +97,41 @@ impl Encoding {
 	}
 }
 
+/// Drops decoded multi-MiB BPE and Jev rank tables unconditionally (for tests).
+#[cfg(test)]
+pub(crate) fn release_idle_tables() -> bool {
+	release_idle_tables_older_than(std::time::Duration::ZERO).0
+}
+
+/// Drops decoded BPE and Jev rank tables untouched for at least `min_idle`.
+/// Returns `(released_any, next_expiry)`.
+pub(crate) fn release_idle_tables_older_than(
+	min_idle: std::time::Duration,
+) -> (bool, Option<std::time::Duration>) {
+	let (bpe_released, bpe_next) = tables::release_idle_bpe_tables_older_than(min_idle);
+	let (jev_released, jev_next) = jev::release_idle_jev_older_than(min_idle);
+	let next = match (bpe_next, jev_next) {
+		(Some(a), Some(b)) => Some(a.min(b)),
+		(a, b) => a.or(b),
+	};
+	(bpe_released | jev_released, next)
+}
+
+#[cfg(test)]
+mod eviction_tests {
+	use super::*;
+
+	#[test]
+	fn idle_eviction_releases_tables_and_preserves_counts() {
+		let sample = "The quick brown fox jumps over 123 lazy dogs — 日本語テスト.";
+		let o200k_before = Encoding::O200kBase.count(sample);
+		let jev_before = Encoding::Jev.count(sample);
+		assert!(release_idle_tables(), "loaded tables should report eviction");
+		assert_eq!(Encoding::O200kBase.count(sample), o200k_before);
+		assert_eq!(Encoding::Jev.count(sample), jev_before);
+	}
+}
+
 #[cfg(test)]
 #[path = "tests"]
 mod tests {

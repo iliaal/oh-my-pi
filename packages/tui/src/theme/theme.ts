@@ -23,6 +23,7 @@ export {
 } from "./symbols";
 export { Theme } from "./theme-class";
 export {
+	clearHighlightCache,
 	createHighlightStream,
 	getEditorTheme,
 	getMarkdownTheme,

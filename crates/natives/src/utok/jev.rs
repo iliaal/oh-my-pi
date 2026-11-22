@@ -30,7 +30,15 @@
 //!
 //! [`Encoding::Qwen3`]: crate::utok::Encoding::Qwen3
 
-use std::sync::LazyLock;
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::Duration,
+};
+
+use parking_lot::RwLock;
 
 use crate::utok::{
 	bpe::{self, PieceMemo, RankTable},
@@ -51,15 +59,71 @@ struct Jev {
 	whole: RankTable,
 }
 
-static JEV: LazyLock<Jev> = LazyLock::new(|| Jev {
-	base:  RankTable::parse(include_bytes!("../../data/jev_base.bin.zst")),
-	whole: RankTable::parse(include_bytes!("../../data/jev_whole.bin.zst")),
-});
+static JEV: RwLock<Option<Arc<Jev>>> = RwLock::new(None);
+static JEV_LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
+
+fn jev() -> Arc<Jev> {
+	{
+		let guard = JEV.read();
+		if let Some(tables) = guard.as_ref() {
+			JEV_LAST_USED_MS.store(crate::memory::now_ms(), Ordering::Relaxed);
+			return Arc::clone(tables);
+		}
+	}
+	let (loaded, freshly_loaded) = {
+		let mut slot = JEV.write();
+		if let Some(tables) = slot.as_ref() {
+			JEV_LAST_USED_MS.store(crate::memory::now_ms(), Ordering::Relaxed);
+			(Arc::clone(tables), false)
+		} else {
+			let tables = Arc::new(Jev {
+				base:  RankTable::parse_with_id(include_bytes!("../../data/jev_base.bin.zst"), 7),
+				whole: RankTable::parse_with_id(include_bytes!("../../data/jev_whole.bin.zst"), 8),
+			});
+			*slot = Some(Arc::clone(&tables));
+			JEV_LAST_USED_MS.store(crate::memory::now_ms(), Ordering::Relaxed);
+			(tables, true)
+		}
+	};
+	if freshly_loaded {
+		crate::memory::cache_loaded();
+	}
+	loaded
+}
+
+/// Drops the decoded Jev rank tables (~8.9 MiB) only if untouched for `min_idle`.
+pub(crate) fn release_idle_jev_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
+	let last = JEV_LAST_USED_MS.load(Ordering::Relaxed);
+	if last == 0 {
+		return (false, None);
+	}
+	let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);
+	let age = crate::memory::now_ms().saturating_sub(last);
+	if age < min_idle_ms {
+		return (false, Some(Duration::from_millis(min_idle_ms - age)));
+	}
+	let dropped = {
+		let mut slot = JEV.write();
+		let current_last = JEV_LAST_USED_MS.load(Ordering::Relaxed);
+		if current_last == 0 {
+			return (false, None);
+		}
+		let current_age = crate::memory::now_ms().saturating_sub(current_last);
+		if current_age < min_idle_ms {
+			return (false, Some(Duration::from_millis(min_idle_ms - current_age)));
+		}
+		JEV_LAST_USED_MS.store(0, Ordering::Relaxed);
+		slot.take()
+	};
+	let released = dropped.is_some();
+	drop(dropped);
+	(released, None)
+}
 
 /// Jev input-token count of `units` (any UTF flavor) as state content,
 /// excluding the request frame. Valid text counts flavor-invariantly.
 pub fn content_token_count<U: Unit>(units: &[U]) -> u32 {
-	let jev = &*JEV;
+	let jev = jev();
 	PieceMemo::with(|memo| {
 		let mut n = 0u32;
 		bpe::for_each_piece(&Splitter::Qwen, true, units, &mut |piece| {

@@ -5,7 +5,15 @@
 //! (UTOK1 + zstd; see `data/families.json`). Patterns come from
 //! `data/families.json` — do not invent them.
 
-use std::sync::LazyLock;
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::Duration,
+};
+
+use parking_lot::RwLock;
 
 use crate::utok::{
 	Encoding,
@@ -13,25 +21,116 @@ use crate::utok::{
 	pretoken::Splitter,
 };
 
+struct EvictableBpe {
+	slot:          RwLock<Option<Arc<BpeEncoding>>>,
+	last_used_ms:  AtomicU64,
+	table_id:      u32,
+	data:          &'static [u8],
+	splitter:      fn() -> Splitter,
+	nfc:           bool,
+	ignore_merges: bool,
+}
+
+impl EvictableBpe {
+	const fn new(
+		table_id: u32,
+		data: &'static [u8],
+		splitter: fn() -> Splitter,
+		nfc: bool,
+		ignore_merges: bool,
+	) -> Self {
+		Self {
+			slot: RwLock::new(None),
+			last_used_ms: AtomicU64::new(0),
+			table_id,
+			data,
+			splitter,
+			nfc,
+			ignore_merges,
+		}
+	}
+
+	fn get(&self) -> Arc<BpeEncoding> {
+		{
+			let guard = self.slot.read();
+			if let Some(enc) = guard.as_ref() {
+				self.last_used_ms.store(crate::memory::now_ms(), Ordering::Relaxed);
+				return Arc::clone(enc);
+			}
+		}
+		let (loaded, freshly_loaded) = {
+			let mut slot = self.slot.write();
+			if let Some(enc) = slot.as_ref() {
+				self.last_used_ms.store(crate::memory::now_ms(), Ordering::Relaxed);
+				(Arc::clone(enc), false)
+			} else {
+				let enc = Arc::new(BpeEncoding {
+					table:         RankTable::parse_with_id(self.data, self.table_id),
+					splitter:      (self.splitter)(),
+					nfc:           self.nfc,
+					ignore_merges: self.ignore_merges,
+				});
+				*slot = Some(Arc::clone(&enc));
+				self.last_used_ms.store(crate::memory::now_ms(), Ordering::Relaxed);
+				(enc, true)
+			}
+		};
+		if freshly_loaded {
+			crate::memory::cache_loaded();
+		}
+		loaded
+	}
+
+	fn release_older_than(&self, min_idle: Duration) -> (bool, Option<Duration>) {
+		let last = self.last_used_ms.load(Ordering::Relaxed);
+		if last == 0 {
+			return (false, None);
+		}
+		let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);
+		let age = crate::memory::now_ms().saturating_sub(last);
+		if age < min_idle_ms {
+			return (false, Some(Duration::from_millis(min_idle_ms - age)));
+		}
+		let dropped = {
+			let mut slot = self.slot.write();
+			let current_last = self.last_used_ms.load(Ordering::Relaxed);
+			if current_last == 0 {
+				return (false, None);
+			}
+			let current_age = crate::memory::now_ms().saturating_sub(current_last);
+			if current_age < min_idle_ms {
+				return (false, Some(Duration::from_millis(min_idle_ms - current_age)));
+			}
+			self.last_used_ms.store(0, Ordering::Relaxed);
+			slot.take()
+		};
+		let released = dropped.is_some();
+		drop(dropped);
+		(released, None)
+	}
+}
+
 // ── OpenAI ──────────────────────────────────────────────────────────────
 // Codepoint scanners in src/scan/{o200k,cl100k}.rs, hand-ported from the
 // tiktoken-rs 0.7.0 patterns (src/tiktoken_ext/openai_public.rs, identical
 // to openai/tiktoken tiktoken_ext/openai_public.py) and differential-tested
 // against tiktoken-rs in tests/openai.rs.
 
-static O200K_BASE: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
-	table:         RankTable::parse(include_bytes!("../../data/o200k_base.bin.zst")),
-	splitter:      Splitter::O200k,
-	nfc:           false,
-	ignore_merges: false,
-});
+static O200K_BASE: EvictableBpe = EvictableBpe::new(
+	1,
+	include_bytes!("../../data/o200k_base.bin.zst"),
+	|| Splitter::O200k,
+	false,
+	false,
+);
 
-static CL100K_BASE: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
-	table:         RankTable::parse(include_bytes!("../../data/cl100k_base.bin.zst")),
-	splitter:      Splitter::Cl100k,
-	nfc:           false,
-	ignore_merges: false,
-});
+static CL100K_BASE: EvictableBpe = EvictableBpe::new(
+	2,
+	include_bytes!("../../data/cl100k_base.bin.zst"),
+	|| Splitter::Cl100k,
+	false,
+	false,
+);
 
 // ── Qwen3 ───────────────────────────────────────────────────────────────
 // Pattern: qwen3.8.tokenizer.json pre_tokenizer Split regex, verified equal
@@ -47,12 +146,8 @@ static CL100K_BASE: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
 #[cfg(test)]
 pub(crate) const QWEN3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-static QWEN3: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
-	table:         RankTable::parse(include_bytes!("../../data/qwen3.bin.zst")),
-	splitter:      Splitter::Qwen,
-	nfc:           true,
-	ignore_merges: false,
-});
+static QWEN3: EvictableBpe =
+	EvictableBpe::new(3, include_bytes!("../../data/qwen3.bin.zst"), || Splitter::Qwen, true, false);
 
 // ── DeepSeek ────────────────────────────────────────────────────────────
 // Three-stage HF Split(Isolated) chain from data/families.json deepseek3
@@ -76,12 +171,13 @@ pub(crate) const DEEPSEEK_STAGE_MAIN: &str = concat!(
 	r"|\s+",
 );
 
-static DEEPSEEK3: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
-	table:         RankTable::parse(include_bytes!("../../data/deepseek3.bin.zst")),
-	splitter:      Splitter::DeepSeek,
-	nfc:           false,
-	ignore_merges: false,
-});
+static DEEPSEEK3: EvictableBpe = EvictableBpe::new(
+	4,
+	include_bytes!("../../data/deepseek3.bin.zst"),
+	|| Splitter::DeepSeek,
+	false,
+	false,
+);
 
 // ── Kimi ────────────────────────────────────────────────────────────────
 // Runtime split: hand-written scanner (`scan::kimi`), a port of the
@@ -102,12 +198,13 @@ pub(crate) const KIMI_K2_PATTERN: &str = concat!(
 	r"|\s+",
 );
 
-static KIMI_K2: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
-	table:         RankTable::parse(include_bytes!("../../data/kimi_k2.bin.zst")),
-	splitter:      Splitter::Kimi,
-	nfc:           false,
-	ignore_merges: false,
-});
+static KIMI_K2: EvictableBpe = EvictableBpe::new(
+	5,
+	include_bytes!("../../data/kimi_k2.bin.zst"),
+	|| Splitter::Kimi,
+	false,
+	false,
+);
 
 // ── GLM ─────────────────────────────────────────────────────────────────
 // Pattern: glm-5.tokenizer.json pre_tokenizer Split regex, verified equal
@@ -125,24 +222,40 @@ static KIMI_K2: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
 #[cfg(test)]
 pub(crate) const GLM5_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-static GLM5: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
-	table:         RankTable::parse(include_bytes!("../../data/glm5.bin.zst")),
-	splitter:      Splitter::Cl100k,
-	nfc:           false,
-	ignore_merges: true,
-});
+static GLM5: EvictableBpe = EvictableBpe::new(
+	6,
+	include_bytes!("../../data/glm5.bin.zst"),
+	|| Splitter::Cl100k,
+	false,
+	true,
+);
 
 /// Resolve the BPE encoding for a non-Claude family.
-pub(crate) fn bpe_for(enc: Encoding) -> &'static BpeEncoding {
+pub(crate) fn bpe_for(enc: Encoding) -> Arc<BpeEncoding> {
 	match enc {
-		Encoding::O200kBase => &O200K_BASE,
-		Encoding::Cl100kBase => &CL100K_BASE,
-		Encoding::Qwen3 => &QWEN3,
-		Encoding::DeepSeekV3 => &DEEPSEEK3,
-		Encoding::KimiK2 => &KIMI_K2,
-		Encoding::Glm5 => &GLM5,
+		Encoding::O200kBase => O200K_BASE.get(),
+		Encoding::Cl100kBase => CL100K_BASE.get(),
+		Encoding::Qwen3 => QWEN3.get(),
+		Encoding::DeepSeekV3 => DEEPSEEK3.get(),
+		Encoding::KimiK2 => KIMI_K2.get(),
+		Encoding::Glm5 => GLM5.get(),
 		_ => unreachable!("count-only families (claude, jev) never reach bpe_for"),
 	}
+}
+
+/// Drops decoded BPE rank tables untouched for at least `min_idle`.
+/// Returns `(released_any, next_expiry)`.
+pub(crate) fn release_idle_bpe_tables_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
+	let mut released = false;
+	let mut next_expiry: Option<Duration> = None;
+	for slot in [&O200K_BASE, &CL100K_BASE, &QWEN3, &DEEPSEEK3, &KIMI_K2, &GLM5] {
+		let (did_release, expiry) = slot.release_older_than(min_idle);
+		released |= did_release;
+		if let Some(wait) = expiry {
+			next_expiry = Some(next_expiry.map_or(wait, |cur| cur.min(wait)));
+		}
+	}
+	(released, next_expiry)
 }
 
 #[cfg(test)]

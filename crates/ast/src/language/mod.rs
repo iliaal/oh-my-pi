@@ -178,7 +178,7 @@ impl_lang_expando!(Just, 'µ', wasm JUST);
 impl_lang_expando!(Kotlin, 'µ', wasm KOTLIN);
 impl_lang_expando!(Nix, '_', wasm NIX);
 impl_lang_expando!(Ocaml, 'µ', wasm OCAML);
-impl_lang_expando!(Php, 'µ', wasm PHP);
+impl_lang_expando!(Php, 'µ', native language_php);
 impl_lang_expando!(Powershell, 'µ', wasm POWERSHELL);
 impl_lang_expando!(Proto, 'µ', wasm PROTOBUF);
 impl_lang_expando!(Python, 'µ', native language_python);

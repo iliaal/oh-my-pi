@@ -26,6 +26,10 @@ use std::{
 };
 
 pub use error::{Error, Result};
+pub use git::{
+	release_idle_handles as release_idle_git_handles,
+	release_idle_handles_older_than as release_idle_git_handles_older_than,
+};
 pub use types::*;
 
 /// Capability points where the backends genuinely diverge. Everything else

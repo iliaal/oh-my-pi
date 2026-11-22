@@ -347,6 +347,8 @@ fn create_unix_napi_tokio_runtime() -> Option<tokio::runtime::Runtime> {
 	tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(desired_worker_threads())
 		.max_blocking_threads(NAPI_TOKIO_MAX_BLOCKING_THREADS)
+		// Retire idle blocking threads before the 5s native heap trim so their
+		// stacks and thread-local allocations are freed ahead of malloc_trim(0).
 		.thread_keep_alive(NAPI_TOKIO_BLOCKING_KEEP_ALIVE)
 		.enable_all()
 		.build()
