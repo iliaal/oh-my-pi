@@ -1,8 +1,54 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+const MAX_CONTENT_CACHE_ENTRIES = 512;
+const MAX_CONTENT_CACHE_CHARS = 8 * 1024 * 1024;
+const MAX_SINGLE_CACHED_FILE_CHARS = 1024 * 1024;
+const MAX_DIR_CACHE_ENTRIES = 512;
+
 const contentCache = new Map<string, string | null>();
 const dirCache = new Map<string, fs.Dirent[]>();
+let contentCacheChars = 0;
+
+function contentEntryChars(value: string | null): number {
+	return value ? value.length : 0;
+}
+
+function deleteContentEntry(abs: string): void {
+	const existing = contentCache.get(abs);
+	if (existing === undefined) return;
+	contentCacheChars -= contentEntryChars(existing);
+	contentCache.delete(abs);
+}
+
+function setContentEntry(abs: string, value: string | null): void {
+	const chars = contentEntryChars(value);
+	if (chars > MAX_SINGLE_CACHED_FILE_CHARS) {
+		deleteContentEntry(abs);
+		return;
+	}
+	deleteContentEntry(abs);
+	while (
+		contentCache.size > 0 &&
+		(contentCache.size >= MAX_CONTENT_CACHE_ENTRIES || contentCacheChars + chars > MAX_CONTENT_CACHE_CHARS)
+	) {
+		const oldest = contentCache.keys().next().value;
+		if (oldest === undefined) break;
+		deleteContentEntry(oldest);
+	}
+	contentCache.set(abs, value);
+	contentCacheChars += chars;
+}
+
+function setDirEntry(abs: string, value: fs.Dirent[]): void {
+	dirCache.delete(abs);
+	while (dirCache.size >= MAX_DIR_CACHE_ENTRIES) {
+		const oldest = dirCache.keys().next().value;
+		if (oldest === undefined) break;
+		dirCache.delete(oldest);
+	}
+	dirCache.set(abs, value);
+}
 
 function resolvePath(filePath: string): string {
 	return path.resolve(filePath);
@@ -11,7 +57,10 @@ function resolvePath(filePath: string): string {
 export async function readFile(filePath: string): Promise<string | null> {
 	const abs = resolvePath(filePath);
 	if (contentCache.has(abs)) {
-		return contentCache.get(abs) ?? null;
+		const cached = contentCache.get(abs) ?? null;
+		contentCache.delete(abs);
+		contentCache.set(abs, cached);
+		return cached;
 	}
 
 	try {
@@ -22,14 +71,14 @@ export async function readFile(filePath: string): Promise<string | null> {
 		// context files (CLAUDE.md -> AGENTS.md) still resolve.
 		const stats = await fs.promises.stat(abs);
 		if (!stats.isFile()) {
-			contentCache.set(abs, null);
+			setContentEntry(abs, null);
 			return null;
 		}
 		const content = await Bun.file(abs).text();
-		contentCache.set(abs, content);
+		setContentEntry(abs, content);
 		return content;
 	} catch {
-		contentCache.set(abs, null);
+		setContentEntry(abs, null);
 		return null;
 	}
 }
@@ -37,15 +86,18 @@ export async function readFile(filePath: string): Promise<string | null> {
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 	const abs = resolvePath(dirPath);
 	if (dirCache.has(abs)) {
-		return dirCache.get(abs) ?? [];
+		const cached = dirCache.get(abs) ?? [];
+		dirCache.delete(abs);
+		dirCache.set(abs, cached);
+		return cached;
 	}
 
 	try {
 		const entries = await fs.promises.readdir(abs, { withFileTypes: true });
-		dirCache.set(abs, entries);
+		setDirEntry(abs, entries);
 		return entries;
 	} catch {
-		dirCache.set(abs, []);
+		setDirEntry(abs, []);
 		return [];
 	}
 }
@@ -104,11 +156,12 @@ export function cacheStats(): { content: number; dir: number } {
 export function clearCache(): void {
 	contentCache.clear();
 	dirCache.clear();
+	contentCacheChars = 0;
 }
 
 export function invalidate(filePath: string): void {
 	const abs = resolvePath(filePath);
-	contentCache.delete(abs);
+	deleteContentEntry(abs);
 	dirCache.delete(abs);
 	const parent = path.dirname(abs);
 	if (parent !== abs) {

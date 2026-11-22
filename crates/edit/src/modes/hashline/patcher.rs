@@ -442,11 +442,12 @@ fn assert_seen_lines(
 	current: Option<&str>,
 	max_columns: usize,
 ) -> Result<(), EditError> {
-	let Some(snapshot) = store.by_content(canonical, text) else {
-		// No retained read (restart, store eviction): the tag still matches the
-		// file, but which rows were displayed whole is unknown. Lines within
-		// every display cap were shown whole wherever they were shown; a longer
-		// one may have been cut, and replacing it from a cut view drops its tail.
+	let Some(seen_opt) = store.seen_lines_for_content(canonical, text) else {
+		// No retained or retired read (restart, or never read): the tag still
+		// matches the file, but which rows were displayed whole is unknown.
+		// Lines within every display cap were shown whole wherever they were
+		// shown; a longer one may have been cut, and replacing it from a cut
+		// view drops its tail.
 		let wide = possibly_cut_anchors(section, blocks, text, max_columns)?;
 		if wide.is_empty() {
 			return Ok(());
@@ -456,7 +457,7 @@ fn assert_seen_lines(
 			unverified_wide_lines_message(section.path.as_str(), &wide),
 		));
 	};
-	let Some(seen) = snapshot.seen_lines else {
+	let Some(seen) = seen_opt else {
 		return Ok(());
 	};
 	if seen.is_empty() {
@@ -483,7 +484,7 @@ fn assert_seen_lines(
 			return Ok(());
 		}
 	}
-	let source = snapshot.text.split('\n').collect::<Vec<_>>();
+	let source = text.split('\n').collect::<Vec<_>>();
 	let mut revealed = Vec::new();
 	for &line in &unseen {
 		let Some(value) = usize::try_from(line)
@@ -522,9 +523,10 @@ fn assert_seen_lines(
 		));
 	}
 	if !truncated {
-		store.record_seen_lines(
+		store.record_seen_lines_for_content(
 			canonical,
 			expected,
+			text,
 			&revealed.iter().map(|item| item.line).collect::<Vec<_>>(),
 		);
 	}

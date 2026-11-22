@@ -404,10 +404,10 @@ function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): Model
 const prewarmedMirrors = new Set<ModelRegistry>();
 
 /**
- * Build worker `peer`'s mirror of `registry` now and compose its catalog
- * (`getAll`, `getAvailable`), so the first subagent session there finds it
- * warm. The mirror stays alive for the worker's life. Resolves once done;
- * rejects when the worker exits first.
+ * Build worker `peer`'s mirror of `registry` now so the first subagent session
+ * there can resolve provider models without waiting on initial handshake. The
+ * mirror stays alive for the worker's life. Resolves once done; rejects when
+ * the worker exits first.
  */
 export async function prewarmModelRegistryMirror(peer: WorkerPeer, registry: ModelRegistry): Promise<void> {
 	const host = await peerState(peer.link).mirrorHost.promise;
@@ -512,10 +512,10 @@ export const authService: ThreadService = {
 		const lanes = globals.slowModeLanes;
 		anthropicSlowModeLanes.useLaneSource(key => lanes.lane(key));
 		const host: MirrorHost = registry => {
-			// Decoding `registry` built the mirror; composing the catalog now keeps first use cheap.
+			// Keep the mirrored registry retained for this worker, but defer full
+			// catalog materialization until a caller actually needs it so subagent
+			// workers do not compose ~5k unused models on boot.
 			prewarmedMirrors.add(registry);
-			registry.getAll("all");
-			registry.getAvailable("all");
 		};
 		settleQuietly(globals.attachMirrorHost(host));
 	},

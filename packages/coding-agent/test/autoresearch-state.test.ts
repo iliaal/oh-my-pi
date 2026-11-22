@@ -6,7 +6,11 @@ import {
 	findBestKeptMetric,
 	reconstructControlState,
 } from "@oh-my-pi/pi-coding-agent/autoresearch/state";
-import { AutoresearchStorage, closeAllAutoresearchStorages } from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
+import {
+	AutoresearchStorage,
+	closeAllAutoresearchStorages,
+	openAutoresearchStorage,
+} from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
 import type { ExperimentResult } from "@oh-my-pi/pi-tui/tools/autoresearch";
 import { findBaselineMetric, findBaselineRunNumber } from "@oh-my-pi/pi-tui/apps/autoresearch-data";
 import type {
@@ -620,5 +624,86 @@ describe("autoresearch tool-call hook", () => {
 		} as unknown as ExtensionAPI;
 		createAutoresearchExtension(api);
 		expect(handlers.has("tool_call")).toBe(false);
+	});
+
+	it("restores the autoresearch widget on resume when a completed first run is pending log", async () => {
+		const dir = makeTempDir().path();
+		const storage = await openAutoresearchStorage(dir);
+		const session = storage.createSession({
+			name: "pending-first-run",
+			primaryMetric: "ms",
+			metricUnit: "ms",
+			direction: "lower",
+			goal: "speed up parser",
+			branch: null,
+			scopePaths: [],
+			offLimits: [],
+		});
+		const now = Date.now();
+		const run = storage.insertRun({
+			sessionId: session.id,
+			segment: session.currentSegment,
+			command: "bash autoresearch.sh",
+			startedAt: now,
+			logPath: "",
+			preRunDirtyPaths: [],
+		});
+		storage.markRunCompleted({
+			runId: run.id,
+			completedAt: now + 5,
+			durationMs: 5,
+			exitCode: 0,
+			timedOut: false,
+			parsedPrimary: 42,
+			parsedMetrics: { ms: 42 },
+			parsedAsi: null,
+		});
+
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+		const api = {
+			appendEntry(): void {},
+			on(event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void): void {
+				handlers.set(event, handler);
+			},
+			registerCommand(): void {},
+			registerShortcut(): void {},
+			registerTool(): void {},
+			getActiveTools(): string[] {
+				return [];
+			},
+			async setActiveTools(): Promise<void> {},
+			sendMessage(): void {},
+			sendUserMessage(): void {},
+		} as unknown as ExtensionAPI;
+		createAutoresearchExtension(api);
+
+		const widgetCalls: Array<{ key: string; content: unknown }> = [];
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			sessionManager: {
+				// Mode was previously turned on then off, leaving no logged results yet,
+				// only the completed first run waiting to be logged.
+				getBranch: () => [
+					{ type: "custom", customType: "autoresearch-control", data: { mode: "on", goal: "speed up parser" } },
+					{ type: "custom", customType: "autoresearch-control", data: { mode: "off" } },
+				],
+				getEntries: () => [],
+				getSessionId: () => "resume-pending-first-run",
+			},
+			ui: {
+				setWidget(key: string, content: unknown): void {
+					widgetCalls.push({ key, content });
+				},
+			},
+		};
+
+		const sessionStart = handlers.get("session_start");
+		expect(sessionStart).toBeDefined();
+		await sessionStart?.({}, ctx);
+		// Wait for the lazy dashboard module import + widget render to settle.
+		await vi.waitFor(() => {
+			expect(widgetCalls.some(call => call.key === "autoresearch" && call.content !== undefined)).toBe(true);
+		});
 	});
 });

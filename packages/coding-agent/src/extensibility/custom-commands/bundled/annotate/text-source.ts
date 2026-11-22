@@ -1,14 +1,12 @@
 import { transcriptEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
-import {
-	COPY_SELECTOR_OVERLAY_OPTIONS,
-	type CopyPickSource,
-	CopySelectorComponent,
-} from "@oh-my-pi/pi-tui/overlays/copy-selector";
+import type { CopyPickSource } from "@oh-my-pi/pi-tui/overlays/copy-selector";
 import { assistantText } from "@oh-my-pi/pi-tui/overlays/copy-targets";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import { isTranscriptEntry } from "../../../../session/session-context";
 import type { SessionEntry } from "../../../../session/session-entries";
 import type { TextReviewSource } from "@oh-my-pi/pi-tui/overlays/annotation-types";
+
+const loadCopySelector = () => import("@oh-my-pi/pi-tui/overlays/copy-selector");
 
 export type AnnotationSourceKind = "code-review" | "last" | "session" | "file" | "prompt" | "draft";
 
@@ -140,6 +138,7 @@ export async function selectSessionTextReviewSource(
 		ctx.ui.notify("No messages to annotate yet.", "warning");
 		return undefined;
 	}
+	const { COPY_SELECTOR_OVERLAY_OPTIONS, CopySelectorComponent } = await loadCopySelector();
 	const selection = await ctx.ui.custom<SessionPick | undefined>(
 		(tui, _theme, _keybindings, done) =>
 			new CopySelectorComponent(entries, {

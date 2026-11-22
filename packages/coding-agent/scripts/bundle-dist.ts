@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
-import { buildDocsIndexPayload } from "./generate-docs-index";
+import { buildDocsIndexPayload, embeddedDocsIndexFiles } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 
@@ -81,7 +81,9 @@ async function cleanBundleOutputs(outDir: string): Promise<void> {
 					entry === "docs-index.generated.txt" ||
 					entry.endsWith(".node") ||
 					entry.endsWith(".js.map") ||
-					/\.json-[^/]+\.zst$/.test(entry) ||
+					/\.(?:json|txt)-[^/]+\.zst$/.test(entry) ||
+					/^(?:perturbation-pool\.json|nerd-font-glyphs)-[^/]+\.txt$/.test(entry) ||
+					/^(?:runner|worker)-[^/]+\.py$/.test(entry) ||
 					(entry.startsWith("CHANGELOG-") && entry.endsWith(".md")) ||
 					obsoleteHtmlExportAssetPattern.test(entry),
 			)
@@ -112,12 +114,14 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			outdir: outDir,
 			target: "bun",
 			// Also refreshes `src/.../extension.generated.json`, which SDK consumers of `src` read.
-			files: await embeddedRelayExtensionFiles(),
+			files: {
+				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedDocsIndexFiles(docsPayload)),
+			},
 			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), inlineNativeNoticesPlugin],
 			external: [...ALWAYS_EXTERNAL, ...RUNTIME_EXTERNAL],
 			define: {
 				"process.env.PI_BUNDLED": JSON.stringify("true"),
-				"process.env.PI_DOCS_EMBED": JSON.stringify(docsPayload.payload),
 			},
 			minify: {
 				whitespace: true,

@@ -1,6 +1,8 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { classifyModel } from "./compat/taxonomy";
-import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
-import modelsData from "./models.json" with { type: "json" };
+import { getCatalogProvider, getCatalogProviders, type ModelCatalog, openModelCatalog } from "./model-catalog-format";
+import modelsJsonAsset from "./models.json" with { type: "file" };
 import { dueDatedCard, dueEffectiveRate } from "./pricing";
 import type {
 	Api,
@@ -15,23 +17,78 @@ import type {
 } from "./types";
 
 /**
- * Static bundled model registry loaded from `models.json`.
+ * Static bundled model registry loaded lazily from `models.json`.
  *
  * This module intentionally exposes compile-time defaults only.
  * It does not include runtime discovery, stencil.so overlays, or on-disk cache state.
  *
+ * The raw compact catalog AST (~200k nested arrays, ~25 MiB) is held weakly after
+ * a short burst window so startup and steady-state processes retain only the
+ * decoded providers actually requested.
+ *
  * For runtime-aware resolution, use `createModelManager()` / `resolveProviderModels()`.
  */
-const catalog = openModelCatalog(modelsData);
-const bundledProviders: readonly KnownProvider[] = Object.freeze(getCatalogProviders(catalog) as KnownProvider[]);
-const bundledProviderSet = new Set<string>(bundledProviders);
+const CATALOG_BURST_HOLD_MS = 500;
+let catalogRef: WeakRef<ModelCatalog> | undefined;
+let catalogBurstHold: ModelCatalog | undefined;
+let catalogReleaseTimer: NodeJS.Timeout | undefined;
+let bundledProvidersCache: readonly KnownProvider[] | undefined;
+let bundledProviderSetCache: ReadonlySet<string> | undefined;
 const modelRegistry = new Map<string, Map<string, Model<Api>>>();
+
+function scheduleCatalogRelease(): void {
+	if (catalogReleaseTimer) clearTimeout(catalogReleaseTimer);
+	catalogReleaseTimer = setTimeout(() => {
+		catalogBurstHold = undefined;
+		catalogReleaseTimer = undefined;
+	}, CATALOG_BURST_HOLD_MS);
+	catalogReleaseTimer.unref?.();
+}
+
+function loadCatalog(): ModelCatalog {
+	const existing = catalogBurstHold ?? catalogRef?.deref();
+	if (existing !== undefined) {
+		catalogBurstHold = existing;
+		scheduleCatalogRelease();
+		return existing;
+	}
+	const asset: unknown = modelsJsonAsset;
+	let parsedData: unknown;
+	if (typeof asset === "string") {
+		const resolved = path.isAbsolute(asset) ? asset : path.resolve(import.meta.dir, asset);
+		const raw = resolved.endsWith(".zst")
+			? Bun.zstdDecompressSync(fs.readFileSync(resolved)).toString("utf8")
+			: fs.readFileSync(resolved, "utf8");
+		parsedData = JSON.parse(raw);
+	} else {
+		parsedData = asset;
+	}
+	const loaded = openModelCatalog(parsedData);
+	if (bundledProvidersCache === undefined) {
+		bundledProvidersCache = Object.freeze(getCatalogProviders(loaded) as KnownProvider[]);
+		bundledProviderSetCache = new Set<string>(bundledProvidersCache);
+	}
+	catalogRef = new WeakRef(loaded);
+	catalogBurstHold = loaded;
+	scheduleCatalogRelease();
+	return loaded;
+}
+
+function ensureBundledProviders(): readonly KnownProvider[] {
+	if (bundledProvidersCache === undefined) {
+		loadCatalog();
+	}
+	return bundledProvidersCache!;
+}
 
 /** Return one provider's bundled models, materialized by the generator. */
 function getProviderModels(provider: string): Map<string, Model<Api>> | undefined {
 	const cachedModels = modelRegistry.get(provider);
 	if (cachedModels !== undefined) return cachedModels;
-	const rawModels = getCatalogProvider(catalog, provider);
+	if (bundledProviderSetCache !== undefined && !bundledProviderSetCache.has(provider)) {
+		return undefined;
+	}
+	const rawModels = getCatalogProvider(loadCatalog(), provider);
 	if (!rawModels) return undefined;
 
 	const providerModels = new Map<string, Model<Api>>();
@@ -51,7 +108,8 @@ export type GeneratedProvider = string;
 
 /** Whether `provider` has bundled rows in models.json (e.g. a provider id authored in KDL). */
 export function isGeneratedProvider(provider: string): provider is GeneratedProvider {
-	return bundledProviderSet.has(provider);
+	ensureBundledProviders();
+	return bundledProviderSetCache!.has(provider);
 }
 
 /** Look up a bundled model; nested catalog values are shared and must not be mutated. */
@@ -62,7 +120,7 @@ export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvi
 
 /** List providers with bundled rows; the array is shared and frozen. */
 export function getBundledProviders(): readonly KnownProvider[] {
-	return bundledProviders;
+	return ensureBundledProviders();
 }
 
 /** List a provider's bundled models; nested catalog values are shared and must not be mutated. */

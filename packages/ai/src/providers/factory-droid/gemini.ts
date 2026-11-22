@@ -1,4 +1,3 @@
-import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import type { RequestPolicy } from "@oh-my-pi/pi-catalog/compat/types";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -34,6 +33,7 @@ import {
 	SKIP_THOUGHT_SIGNATURE,
 } from "../google-shared";
 import type { Content, GenerateContentResponse, Part } from "../google-types";
+import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "../thinking-replay-predicates";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
@@ -89,25 +89,7 @@ function mapFactoryDroidFinishReason(reason: string): {
 	return { stopReason: "error", errorMessage: `Unknown finish reason: ${reason}` };
 }
 
-/** Transports whose outputs carry Gemini-verifiable signatures (Factory's own outputs are stamped google-generative-ai). */
-const GOOGLE_APIS: Record<string, true> = {
-	"google-generative-ai": true,
-	"google-vertex": true,
-	"google-gemini-cli": true,
-};
-
-/** Whether Factory serves `model` on this Gemini generate wire rather than through an inner Anthropic or OpenAI model. */
-export function isFactoryDroidGeminiWire(model: Pick<Model, "id" | "requestModelId">): boolean {
-	return resolveFactoryDroidPolicy(model)?.wire === "google-generate";
-}
-
-/**
- * Whether {@link adoptFactoryReplay} may keep `turn`'s opaque reasoning payload
- * (thinking and call signatures): only a Google-origin turn's survive.
- */
-export function keepsFactoryGeminiReasoning(turn: Pick<AssistantMessage, "api">): boolean {
-	return GOOGLE_APIS[turn.api] === true;
-}
+export { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning };
 
 /**
  * Digest of what a turn says: visible text, thinking and tool calls. A turn

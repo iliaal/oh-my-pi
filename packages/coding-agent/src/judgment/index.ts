@@ -51,6 +51,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
+import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { normalizeModelContextImages } from "../utils/image-loading";
@@ -60,12 +61,14 @@ import type { ModelRegistry } from "../config/model-registry";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import {
 	formatModelStringWithRouting,
+	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveRoleChain,
 	type RoleChainCandidate,
 } from "../config/model-resolver";
-import { roleCandidatePool } from "../config/model-roles";
+import { formatModelRoleAlias, getRoleInfo, roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
+import { cfgRetryFallbackChains } from "../session/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import type { JudgmentRecord, JudgmentRecordAnswer } from "../session/session-entries";
 import { isModelUsageLedger, type ModelUsageLedger } from "../session/model-usage-journal";
@@ -193,11 +196,17 @@ interface RegistryWithRejections extends ModelRegistry {
 	[kRoleChain]?: {
 		settings: Settings;
 		revision: number;
+		restrictedProvider: string | null | undefined;
 		pool: Model[];
 		roleChain: RoleChainCandidate[];
 		list: RoleChainCandidate[];
 		expiresAt: number;
 	};
+}
+
+function restrictedJudgeProvider(settings: Settings, sessionModel?: Model): string | null | undefined {
+	if (!cfgNoJudge.get(settings) && !cfgOffline.get(settings)) return undefined;
+	return sessionModel?.provider ?? null;
 }
 
 /**
@@ -209,18 +218,27 @@ interface RegistryWithRejections extends ModelRegistry {
 function cachedJudgeRoleChain(
 	settings: Settings,
 	registry: RegistryWithRejections,
+	sessionModel?: Model,
 ): { pool: Model[]; roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
 	const now = Date.now();
 	const revision = settings.revision;
+	const restrictedProvider = restrictedJudgeProvider(settings, sessionModel);
 	const cached = registry[kRoleChain];
-	if (cached && cached.settings === settings && cached.revision === revision && now < cached.expiresAt) {
+	if (
+		cached &&
+		cached.settings === settings &&
+		cached.revision === revision &&
+		cached.restrictedProvider === restrictedProvider &&
+		now < cached.expiresAt
+	) {
 		return cached;
 	}
-	const pool = roleCandidatePool("judge", settings, registry);
+	const pool = judgeCandidatePool(settings, registry, sessionModel);
 	const roleChain = resolveRoleChain("judge", settings, pool);
 	const entry = {
 		settings,
 		revision,
+		restrictedProvider,
 		pool,
 		roleChain,
 		list: textJudgeRoleChain(roleChain),
@@ -382,8 +400,78 @@ function unfitBox(box: BoxEdges, content: BoxEdges): BoxEdges {
 	return { top: y(box.top), bottom: y(box.bottom), left: x(box.left), right: x(box.right) };
 }
 
-function judgeRoleChain(settings: Settings, registry: ModelRegistry): RoleChainCandidate[] {
-	return textJudgeRoleChain(resolveRoleChain("judge", settings, roleCandidatePool("judge", settings, registry)));
+function judgeCandidatePool(settings: Settings, registry: ModelRegistry, sessionModel?: Model): Model[] {
+	if (cfgNoJudge.get(settings) || cfgOffline.get(settings)) {
+		const provider = sessionModel?.provider;
+		if (!provider) return [];
+		if (typeof registry.getAvailableForProviders === "function") {
+			return registry
+				.getAvailableForProviders(new Set([provider]), "all")
+				.filter(getRoleInfo("judge", settings).accepts);
+		}
+		return roleCandidatePool("judge", settings, registry).filter(model => model.provider === provider);
+	}
+	if (
+		typeof registry.getAvailableForProviders !== "function" ||
+		typeof registry.hasProvider !== "function" ||
+		typeof registry.getProviderModels !== "function"
+	) {
+		return roleCandidatePool("judge", settings, registry);
+	}
+	const configured = settings.getModelRole("judge")?.trim();
+	const primarySelector = configured || formatModelRoleAlias("judge");
+	const configuredFallbacks = cfgRetryFallbackChains.get(settings).judge;
+	const fallbackSelectors = Array.isArray(configuredFallbacks)
+		? configuredFallbacks
+		: (roleDefaultModels().judge ?? []);
+	const rawSelectors = [primarySelector, ...fallbackSelectors];
+	const providers = new Set<string>();
+	const requestedPairs: Array<{ provider: string; modelId: string }> = [];
+	let allProviderQualified = true;
+	for (const selector of rawSelectors) {
+		const expanded = resolveConfiguredModelPatterns(selector, settings);
+		for (const pattern of expanded) {
+			const trimmed = pattern.trim();
+			if (!trimmed) continue;
+			const slash = trimmed.indexOf("/");
+			if (slash <= 0 || trimmed.startsWith("@") || trimmed.toLowerCase().startsWith("pi/")) {
+				allProviderQualified = false;
+				break;
+			}
+			const prefix = trimmed.slice(0, slash);
+			if (!registry.hasProvider(prefix)) {
+				allProviderQualified = false;
+				break;
+			}
+			providers.add(prefix);
+			const rest = trimmed.slice(slash + 1);
+			const modelId = rest.split(/[:@]/, 1)[0] ?? rest;
+			requestedPairs.push({ provider: prefix.toLowerCase(), modelId: modelId.toLowerCase() });
+		}
+		if (!allProviderQualified) break;
+	}
+	if (!allProviderQualified) {
+		return roleCandidatePool("judge", settings, registry);
+	}
+	if (providers.size === 0) return [];
+	const narrowed = registry.getAvailableForProviders(providers, "all").filter(getRoleInfo("judge", settings).accepts);
+	// Fall back to the full pool when a slash-containing flat model id (e.g.
+	// aggregator model "openai/gpt-oss-120b") does not exist on the named
+	// provider and could be hosted under another provider such as OpenRouter.
+	const hasCrossProviderSlashCandidate = requestedPairs.some(
+		({ provider, modelId }) =>
+			modelId.length > 0 &&
+			!narrowed.some(m => m.provider.toLowerCase() === provider && m.id.toLowerCase() === modelId) &&
+			registry.getProviderModels(provider).every(m => m.id.toLowerCase() !== modelId),
+	);
+	if (narrowed.length === 0 || hasCrossProviderSlashCandidate) {
+		return roleCandidatePool("judge", settings, registry);
+	}
+	return narrowed;
+}
+
+function judgeRoleChain(settings: Settings, registry: ModelRegistry, sessionModel?: Model): RoleChainCandidate[] {
+	return textJudgeRoleChain(resolveRoleChain("judge", settings, judgeCandidatePool(settings, registry, sessionModel)));
 }
 
 /** The candidate's rejection while it is still in force. */
@@ -403,9 +491,11 @@ function activeRejection(
  * Judge-heavy features gate on it, e.g. the `find` tool under `find.enabled: auto`.
  */
 export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
-	const primary = allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel).find(
-		candidate => activeRejection(registry, candidate) === undefined,
-	);
+	const primary = allowedJudgeCandidates(
+		judgeRoleChain(settings, registry, sessionModel),
+		settings,
+		sessionModel,
+	).find(candidate => activeRejection(registry, candidate) === undefined);
 	return primary !== undefined && kindOf(primary) === "native";
 }
 
@@ -422,7 +512,11 @@ export function nativeJudgeRejection(
 	// Skip resolving the role chain until some candidate was rejected.
 	if (!(registry as RegistryWithRejections)[kRejections]?.size) return undefined;
 	let first: string | undefined;
-	for (const candidate of allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel)) {
+	for (const candidate of allowedJudgeCandidates(
+		judgeRoleChain(settings, registry, sessionModel),
+		settings,
+		sessionModel,
+	)) {
 		const rejection = activeRejection(registry, candidate);
 		if (!rejection) return undefined;
 		if (kindOf(candidate) === "native") {
@@ -738,8 +832,8 @@ export class ChainJudge implements Judge {
 	}
 
 	#roleChains(): { roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
-		const { settings, registry, leadModel, purpose } = this.#deps;
-		const cached = cachedJudgeRoleChain(settings, registry);
+		const { settings, registry, leadModel, purpose, sessionModel } = this.#deps;
+		const cached = cachedJudgeRoleChain(settings, registry, sessionModel);
 		const selector = leadModel?.trim();
 		if (!selector) return cached;
 		if (this.#lead?.source === cached) return this.#lead;

@@ -18,17 +18,20 @@ import { formatKeyHint, formatKeyHints, type KeybindingsManager } from "../app-k
 import type { Keybinding } from "../keybindings";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { type Theme } from "../theme/theme";
-import type {
-	AnnotationOverlayDraft,
-	CodeReviewAnnotation,
-	CodeReviewOverlayResult,
-	ReviewDiffFile,
-	ReviewDiffRow,
-	ReviewSourceRow,
-	TextReviewAnnotation,
-	TextReviewOverlayResult,
-	TextReviewSource,
+import {
+	type AnnotationOverlayDraft,
+	type CodeReviewAnnotation,
+	type CodeReviewOverlayResult,
+	type ReviewDiffFile,
+	type ReviewDiffRow,
+	type ReviewSourceRow,
+	splitTextLines,
+	type TextReviewAnnotation,
+	type TextReviewOverlayResult,
+	type TextReviewSource,
 } from "./annotation-types";
+
+export { splitTextLines };
 import {
 	bottomBorder,
 	divider,
@@ -147,11 +150,6 @@ function sanitizeStatusText(text: string): string {
 		.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 		.replace(/ +/g, " ")
 		.trim();
-}
-
-/** Splits a text source into the overlay's 1-based annotatable lines. */
-export function splitTextLines(text: string): string[] {
-	return text.split(/\r\n|\n|\r/);
 }
 
 function isTextSource(value: readonly ReviewDiffFile[] | TextReviewSource): value is TextReviewSource {

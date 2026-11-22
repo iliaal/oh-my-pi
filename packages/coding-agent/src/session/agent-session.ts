@@ -418,6 +418,7 @@ import {
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
+import { beginIdleMemoryTrimActivity, endIdleMemoryTrimActivity, scheduleIdleMemoryTrim } from "./idle-memory-trim";
 import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
@@ -1111,6 +1112,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#powerAssertion: PowerAssertionHandle | undefined;
+	#idleMemoryTrimLease = false;
 	#scopedModelsRefresher: (() => Promise<void>) | undefined;
 
 	readonly configWarnings: string[] = [];
@@ -1582,13 +1584,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#acquireIdleMemoryTrimLease(): void {
+		if (this.#idleMemoryTrimLease) return;
+		this.#idleMemoryTrimLease = true;
+		beginIdleMemoryTrimActivity();
+	}
+
+	#releaseIdleMemoryTrimLease(): void {
+		if (!this.#idleMemoryTrimLease) return;
+		this.#idleMemoryTrimLease = false;
+		endIdleMemoryTrimActivity();
+	}
+
 	/** Suspend turn-scoped sleep prevention only once the agent has actually parked. */
 	#onAgentPauseChange(paused: boolean): void {
 		if (paused) {
 			this.#releasePowerAssertion();
+			this.#releaseIdleMemoryTrimLease();
 			this.#endComputerTurn();
 		} else if (this.#promptInFlightCount > 0) {
 			this.#acquirePowerAssertion();
+			this.#acquireIdleMemoryTrimLease();
 			this.#resumeComputerTurn();
 		}
 	}
@@ -1597,6 +1613,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
+			this.#acquireIdleMemoryTrimLease();
 			this.#beginComputerTurn();
 		}
 		return this.#inFlightEpoch;
@@ -1611,6 +1628,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#promptInFlightCount !== 0) return;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
+		this.#releaseIdleMemoryTrimLease();
 		this.#endComputerTurn();
 		// The prompt can unwind before abort() reaches its own idle barrier. Once the core loop is
 		// idle its claimed inputs have been restored, so promote forced follow-ups before the drain.
@@ -2164,6 +2182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#clientPromptInFlightCount = 0;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
+		this.#releaseIdleMemoryTrimLease();
 		this.#endComputerTurn();
 		// The abort/disposal cleared every in-flight bracket: wake steers
 		// parked on a dispatch that will never go live — they re-check
@@ -3277,6 +3296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchModelAvailabilitySettings();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
+		scheduleIdleMemoryTrim();
 	}
 
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
@@ -7262,6 +7282,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		this.#releasePowerAssertion();
+		this.#releaseIdleMemoryTrimLease();
 		await cleanupEmptyMoveSession(this.sessionManager, this.#movedFromEmptySessionFile);
 		this.#movedFromEmptySessionFile = undefined;
 		this.#closeAllProviderSessions("dispose");

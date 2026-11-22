@@ -17,7 +17,6 @@ import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import {
 	isReasoningField,
-	isReasoningSourceSignature,
 	MISTRAL_CONTENT_PARTS_SIGNATURE,
 	parseReasoningDetailsSignature,
 	type ReasoningDetailsSignature,
@@ -59,6 +58,7 @@ import {
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { completionsDropsOwnThinking, isLiteLLMThinkingSignature } from "./thinking-replay-predicates";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import {
 	adaptSchemaForStrict,
@@ -360,9 +360,7 @@ function getLiteLLMThinkingBlocksDelta(delta: object): unknown[] | undefined {
  * reasoning field name, the Mistral content-parts marker, or a
  * `reasoning_details` envelope.
  */
-export function isLiteLLMThinkingSignature(signature: string | undefined): signature is string {
-	return !!signature && !isReasoningSourceSignature(signature) && !parseReasoningDetailsSignature(signature);
-}
+export { completionsDropsOwnThinking, isLiteLLMThinkingSignature };
 
 /**
  * Rebuilds LiteLLM `thinking_blocks` from a stored assistant turn. Thinking
@@ -2514,19 +2512,6 @@ function maybeAddAnthropicCacheControl(compat: ResolvedOpenAICompat, messages: C
  * sends it. Blocks with a raw LiteLLM signature ({@link isLiteLLMThinkingSignature})
  * still replay in `thinking_blocks`.
  */
-export function completionsDropsOwnThinking(
-	model: { api?: string; reasoning?: boolean; compat?: Model["compat"] } | null | undefined,
-): boolean {
-	if (model?.api !== "openai-completions" || !model.compat) return false;
-	const compat = model.compat as ResolvedOpenAICompat;
-	// A row without a resolved replay flag can't tell; counting the thinking never undercounts.
-	if (!("replayReasoningContent" in compat)) return false;
-	return (
-		!completionsSendsOwnThinking(model, compat) &&
-		(compat.whenThinking === undefined || !completionsSendsOwnThinking(model, compat.whenThinking))
-	);
-}
-
 export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,

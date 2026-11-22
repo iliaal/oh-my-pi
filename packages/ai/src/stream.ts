@@ -42,20 +42,16 @@ import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
-import { type FactoryDroidOptions, streamFactoryDroid } from "./providers/factory-droid";
-import { streamGitLabDuo } from "./providers/gitlab-duo";
-import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
+import type { FactoryDroidOptions } from "./providers/factory-droid";
+import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
 import { perturbContext } from "./prompts/perturbation";
 import { getVertexAccessToken } from "./providers/google-auth";
 import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
-import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
-import { streamPiNative } from "./providers/pi-native-client";
-import { streamSynthetic } from "./providers/synthetic";
 import {
 	streamAnthropic,
 	streamAntigravityCli,
@@ -64,14 +60,20 @@ import {
 	streamBedrock,
 	streamCursor,
 	streamDevin,
+	streamFactoryDroid,
+	streamGitLabDuo,
+	streamGitLabDuoWorkflow,
 	streamGoogle,
 	streamGoogleGeminiCli,
 	streamGoogleVertex,
+	streamKimi,
 	streamKiro,
 	streamOllama,
 	streamOpenAICodexResponses,
 	streamOpenAICompletions,
 	streamOpenAIResponses,
+	streamPiNative,
+	streamSynthetic,
 } from "./providers/register-builtins";
 import { getProviderHooks } from "./provider-hooks";
 import { getProviderDefinition } from "./registry";
@@ -1559,6 +1561,12 @@ function streamSimpleDispatch<TApi extends Api>(
 
 	// Kimi Code - route to dedicated handler that wraps OpenAI or Anthropic API
 	if (model.provider === "kimi-code") {
+		if (
+			(model.compat as { kimiApiFormat?: string } | undefined)?.kimiApiFormat === undefined &&
+			!requestOptions?.kimiApiFormat
+		) {
+			throw new Error(`Kimi Code model ${model.id} has no resolved API format`);
+		}
 		// streamKimi handles openai/anthropic format mapping internally, but the
 		// mandatory-reasoning clamp is a request-shaping concern owned here: K3's
 		// `supports_thinking_type: "only"` endpoint rejects disabled/omitted

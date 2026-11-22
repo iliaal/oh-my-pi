@@ -140,6 +140,9 @@ function makeRegistry(models: Model<Api>[], keys: Record<string, string> = {}): 
 	const registry = new ModelRegistry(authStorage, "/nonexistent/judgment-chain-models.yml");
 	// Return the supplied fixtures directly; getAvailable's normal auth filtering is intentionally bypassed.
 	vi.spyOn(registry, "getAvailable").mockReturnValue(models);
+	vi.spyOn(registry, "getAvailableForProviders").mockImplementation(providers =>
+		models.filter(model => providers.has(model.provider)),
+	);
 	return registry;
 }
 
@@ -1817,5 +1820,41 @@ describe("ChainJudge", () => {
 			["judgment", { usd: 0.01, inputUsd: 0.01, outputUsd: 0 }],
 			["judgment", { usd: 0.01, inputUsd: 0.01, outputUsd: 0 }],
 		]);
+	});
+
+	it("agrees between hasNativeJudge and ChainJudge dispatch when two providers share a selector under models.noJudge", async () => {
+		const openrouterChat: Model = {
+			...ONLINE,
+			provider: "openrouter",
+			id: "chat-on-openrouter",
+		};
+		const settings = Settings.isolated({
+			"models.noJudge": true,
+			modelRoles: { judge: `${JEV_PREVIEW.provider}/${JEV_PREVIEW.id},${OPENROUTER_JEV.provider}/${OPENROUTER_JEV.id}` },
+		});
+		const registry = makeRegistry([JEV_PREVIEW, OPENROUTER_JEV, openrouterChat], {
+			typesafe: "ts-key",
+			openrouter: "or-key",
+		});
+		const urls: string[] = [];
+		const chatSpy = vi.spyOn(ai, "completeSimple");
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async url => {
+				urls.push(String(url));
+				return Response.json({
+					model: "jev-1.13.0",
+					answers: { level: { type: "choice", choice: "high" } },
+					usage: { input_tokens: 8, output_tokens: 2 },
+				});
+			}),
+		);
+
+		expect(hasNativeJudge(settings, registry, openrouterChat)).toBe(true);
+		const judge = new ChainJudge({ settings, registry, purpose: "test", sessionModel: openrouterChat });
+		const result = await judge.judge({ state: "rename a local", questions: { level: TIER_QUESTION } });
+
+		expect(result.answers.level.choice).toBe("high");
+		expect(urls).toEqual([OPENROUTER_DECISIONS_URL]);
+		expect(chatSpy).not.toHaveBeenCalled();
 	});
 });

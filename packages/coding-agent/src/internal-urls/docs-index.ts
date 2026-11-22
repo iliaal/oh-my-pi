@@ -14,12 +14,13 @@
  * resolve docs and never probe the consumer's `node_modules/docs` — and then to
  * the repo `docs/` directory on disk for a monorepo checkout.
  */
-import { readFileSync } from "node:fs";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { Glob } from "bun";
+import { embeddedDocsIndexAsset } from "./embedded-docs-index";
 
 const docsEmbed = process.env.PI_DOCS_EMBED ?? "";
 
@@ -78,7 +79,7 @@ function readDocsFromDisk(): DocsIndex | null {
 		for (const relativePath of new Glob("**/*.md").scanSync(docsDir)) {
 			const normalized = relativePath.split(path.sep).join("/");
 			filenames.push(normalized);
-			bodies[normalized] = readFileSync(path.join(docsDir, relativePath), "utf8");
+			bodies[normalized] = fs.readFileSync(path.join(docsDir, relativePath), "utf8");
 		}
 	} catch (err) {
 		if (isEnoent(err)) return null;
@@ -99,7 +100,7 @@ function readShippedEmbed(): DocsIndex | null {
 	const embedPath = path.resolve(import.meta.dir, "../../dist/docs-index.generated.txt");
 	let raw: string;
 	try {
-		raw = readFileSync(embedPath, "utf8");
+		raw = fs.readFileSync(embedPath, "utf8");
 	} catch (err) {
 		if (isEnoent(err)) return null;
 		throw err;
@@ -121,13 +122,39 @@ function emptyIndex(): DocsIndex {
 	return { filenames: [], getBody: () => Promise.resolve(undefined) };
 }
 
+function readEmbeddedAsset(): DocsIndex | null {
+	if (embeddedDocsIndexAsset === null) return null;
+	const assetPath = path.resolve(import.meta.dir, embeddedDocsIndexAsset);
+	let compressed: Buffer;
+	try {
+		compressed = fs.readFileSync(assetPath);
+	} catch (err) {
+		if (isEnoent(err)) return null;
+		throw err;
+	}
+	const raw = Bun.zstdDecompressSync(compressed).toString("utf8");
+	const decoded = decodeDocsIndex(raw);
+	if (decoded === null) {
+		throw new Error(
+			"Malformed embedded docs index asset: non-empty payload without a newline separator. Rebuild the binary or bundle.",
+		);
+	}
+	return decoded;
+}
+
 let index: DocsIndex | undefined;
 /** Filesystem root backing the corpus when it was read from disk; `null` for embed/shipped/empty. */
 let diskRoot: string | null | undefined;
 function getIndex(): DocsIndex {
 	if (index !== undefined) return index;
-	// Populated embed in compiled binaries / npm bundle entrypoint. A non-empty
-	// payload with no newline is a broken build (truncated/corrupt embed).
+	// Lazy zstd file asset embedded in compiled binaries and npm bundles.
+	const fromAsset = readEmbeddedAsset();
+	if (fromAsset !== null) {
+		index = fromAsset;
+		diskRoot = null;
+		return index;
+	}
+	// Populated define embed (tests or external bundlers injecting PI_DOCS_EMBED).
 	if (docsEmbed.length > 0) {
 		const decoded = decodeDocsIndex(docsEmbed);
 		if (decoded === null) {

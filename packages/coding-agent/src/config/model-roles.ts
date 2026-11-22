@@ -9,7 +9,7 @@ import {
 	type ModelBrowserRegistry,
 	type ModelBrowserRoleInfo,
 	type ModelRole,
-} from "@oh-my-pi/pi-tui/overlays/model-browser";
+} from "@oh-my-pi/pi-tui/overlays/model-roles-schema";
 import { isValidThemeColor } from "@oh-my-pi/pi-tui/theme";
 import type { Settings } from "./settings";
 
@@ -29,8 +29,8 @@ export function formatModelRoleAlias(role: string): string {
 	return `${MODEL_ROLE_ALIAS_PREFIX}${role}`;
 }
 
-export type { ModelRole } from "@oh-my-pi/pi-tui/overlays/model-browser";
-export { CHAT_MODEL_ROLE_IDS, KIND_ROLE_IDS, MODEL_ROLE_IDS } from "@oh-my-pi/pi-tui/overlays/model-browser";
+export type { ModelRole } from "@oh-my-pi/pi-tui/overlays/model-roles-schema";
+export { CHAT_MODEL_ROLE_IDS, KIND_ROLE_IDS, MODEL_ROLE_IDS } from "@oh-my-pi/pi-tui/overlays/model-roles-schema";
 
 export type ModelRoleInfo = ModelBrowserRoleInfo;
 

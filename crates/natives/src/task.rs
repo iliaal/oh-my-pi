@@ -496,11 +496,22 @@ where
 ///
 /// Never dropped: dropping a runtime from inside another one panics, and this
 /// lives as long as the addon.
+/// Upper bound on filesystem walk runtime workers. Keeps directory walks
+/// parallel without spawning one Tokio thread (and glibc arena) per logical CPU
+/// on high-core hosts.
+const FS_RUNTIME_MAX_WORKERS: usize = 6;
+const FS_RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+
 static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+	let workers = std::thread::available_parallelism()
+		.map_or(1, |n| n.get())
+		.clamp(1, FS_RUNTIME_MAX_WORKERS);
 	tokio::runtime::Builder::new_multi_thread()
 		// A distinct name so these threads are tellable apart from the
 		// scheduler's in `/proc/<pid>/task/*/comm` when a stall is diagnosed.
 		.thread_name("pi-fs-worker")
+		.worker_threads(workers)
+		.max_blocking_threads(FS_RUNTIME_MAX_BLOCKING_THREADS)
 		.enable_all()
 		.build()
 		.expect("filesystem runtime")

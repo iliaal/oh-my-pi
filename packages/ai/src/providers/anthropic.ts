@@ -4,7 +4,7 @@ import {
 	isOfficialAnthropicApiUrl,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
-import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
+import { hostMatchesUrl, isVertexRawPredictUrl } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -12,14 +12,7 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import {
-	$env,
-	$flag,
-	logger,
-	parseJsonWithRepair,
-	parseStreamingJsonThrottled,
-	readSseEvents,
-} from "@oh-my-pi/pi-utils";
+import { $flag, logger, parseJsonWithRepair, parseStreamingJsonThrottled, readSseEvents } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -208,13 +201,17 @@ import {
 } from "./anthropic-threads";
 import {
 	ANTHROPIC_OPAQUE_CLIENT_ANCHOR_KEY,
+	anthropicHostRunsTool,
 	anthropicProviderSessionStateKey,
 	clearAnthropicFastModeFallback,
+	getUmansWebSearchHeader,
 	isAnthropicFastModeFallbackDisabled,
 	normalizeAnthropicBaseUrl,
+	shouldUseUmansGatewayWebSearch,
 } from "./anthropic-state";
 
 export {
+	anthropicHostRunsTool,
 	applyClaudeToolPrefix,
 	clearAnthropicFastModeFallback,
 	deriveClaudeDeviceId,
@@ -648,46 +645,6 @@ export function wrapFetchForCch(base: FetchImpl): FetchImpl {
 		}
 		return base(input, init);
 	};
-}
-
-const UMANS_WEBSEARCH_PROVIDER_HEADER = "X-Umans-Websearch-Provider";
-const UMANS_WEBSEARCH_TOOL_NAME = "web_search";
-
-function normalizeUmansWebSearchProvider(value: string | undefined): "native" | "exa" | undefined {
-	const normalized = value?.trim().toLowerCase();
-	return normalized === "native" || normalized === "exa" ? normalized : undefined;
-}
-
-function getUmansWebSearchProvider(headers: Record<string, string> | undefined): "native" | "exa" | undefined {
-	const explicit = getHeaderCaseInsensitive(headers, UMANS_WEBSEARCH_PROVIDER_HEADER);
-	if (explicit !== undefined) return normalizeUmansWebSearchProvider(explicit);
-	return normalizeUmansWebSearchProvider($env.UMANS_WEBSEARCH_PROVIDER);
-}
-
-function getUmansWebSearchHeader(
-	model: Model<"anthropic-messages">,
-	headers: Record<string, string> | undefined,
-): Record<string, string> | undefined {
-	if (!modelMatchesHost(model, "umans")) return undefined;
-	const provider = getUmansWebSearchProvider(headers);
-	return provider ? { [UMANS_WEBSEARCH_PROVIDER_HEADER]: provider } : undefined;
-}
-
-/**
- * Whether a request to `model` sends the tool `name` for the host to run itself, never dispatching the call to the
- * client: the same decision `encodeAnthropicToolName` makes on the wire.
- */
-export function anthropicHostRunsTool(
-	model: Model<"anthropic-messages">,
-	name: string,
-	headers?: Record<string, string>,
-): boolean {
-	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
-	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
-}
-
-function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
-	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
 }
 
 function encodeAnthropicToolName(

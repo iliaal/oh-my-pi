@@ -14,7 +14,7 @@
 //! take part; providers, network, FUSE, and overlay mounts are always listed.
 //! Only [`crate::Detail::Minimal`] walks use the cache: file sizes and mtimes
 //! change without touching their directory's stamp. The cache holds at most
-//! about 64 MiB of listings, dropping whole shards when full. It needs no
+//! about 16 MiB of listings, dropping whole shards when full. It needs no
 //! invalidation: a change to a directory changes its stamp.
 
 use std::{
@@ -23,7 +23,7 @@ use std::{
 	path::Path,
 	sync::{
 		Arc, LazyLock,
-		atomic::{AtomicI64, Ordering},
+		atomic::{AtomicI64, AtomicUsize, Ordering},
 	},
 	time::{SystemTime, UNIX_EPOCH},
 };
@@ -41,7 +41,7 @@ use crate::{
 const CACHED_SOURCES: Sources = Sources { vcs: true, custom: None, parents: true };
 
 /// Listing budget of the process-wide cache.
-const MAX_BYTES: i64 = 64 << 20;
+const MAX_BYTES: i64 = 16 << 20;
 
 const SHARDS: usize = 64;
 
@@ -76,10 +76,11 @@ type Shard = RwLock<HashMap<Box<[u8]>, Arc<CachedDir>>>;
 
 /// Sharded map from absolute directory path to its listing.
 pub(crate) struct Cache {
-	hasher:    RandomState,
-	shards:    Box<[Shard]>,
-	bytes:     AtomicI64,
-	max_bytes: i64,
+	hasher:      RandomState,
+	shards:      Box<[Shard]>,
+	bytes:       AtomicI64,
+	trim_cursor: AtomicUsize,
+	max_bytes:   i64,
 }
 
 impl Cache {
@@ -89,6 +90,7 @@ impl Cache {
 			hasher: RandomState::new(),
 			shards: (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
 			bytes: AtomicI64::new(0),
+			trim_cursor: AtomicUsize::new(0),
 			max_bytes,
 		}
 	}
@@ -122,16 +124,34 @@ impl Cache {
 	/// Empties shards, starting after the one just written, until the cache
 	/// fits its budget again.
 	fn evict(&self, written: usize) {
+		self.evict_to(written, self.max_bytes);
+	}
+
+	fn evict_to(&self, start: usize, target_bytes: i64) -> bool {
+		let mut freed_any = false;
 		for offset in 1..=SHARDS {
-			if self.bytes.load(Ordering::Relaxed) <= self.max_bytes {
-				return;
+			if self.bytes.load(Ordering::Relaxed) <= target_bytes {
+				return freed_any;
 			}
 			let freed: i64 = {
-				let mut shard = self.shards[(written + offset) % SHARDS].write();
+				let mut shard = self.shards[(start + offset) % SHARDS].write();
 				shard.drain().map(|(_, dir)| dir.size).sum()
 			};
-			self.bytes.fetch_sub(freed, Ordering::Relaxed);
+			if freed > 0 {
+				freed_any = true;
+				self.bytes.fetch_sub(freed, Ordering::Relaxed);
+			}
 		}
+		freed_any
+	}
+
+	/// Evict shards on idle until retained listings fit within `target_bytes`.
+	pub(crate) fn trim_to(&self, target_bytes: i64) -> bool {
+		if self.bytes.load(Ordering::Relaxed) <= target_bytes {
+			return false;
+		}
+		let start = self.trim_cursor.fetch_add(1, Ordering::Relaxed) % SHARDS;
+		self.evict_to(start, target_bytes)
 	}
 
 	/// The cached listing of the directory at `abs` if it is still current,
@@ -228,4 +248,31 @@ fn now_nanos() -> i64 {
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.map_or(0, |elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn dummy_dir(size: i64) -> CachedDir {
+		CachedDir {
+			stamp: Stamp::default(),
+			listing: Listing::default(),
+			names: Names::default(),
+			ignores: None,
+			size,
+		}
+	}
+
+	#[test]
+	fn trim_to_evicts_shards_down_to_target_bytes() {
+		let cache = Cache::new(1024);
+		for i in 0..32u8 {
+			cache.put(&[b'd', i], dummy_dir(32));
+		}
+		assert!(cache.bytes.load(Ordering::Relaxed) > 256);
+		assert!(cache.trim_to(256));
+		assert!(cache.bytes.load(Ordering::Relaxed) <= 256);
+		assert!(!cache.trim_to(256));
+	}
 }

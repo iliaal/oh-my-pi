@@ -16,8 +16,7 @@ import {
 	saveWatchdogConfigFile,
 } from "../../advisor";
 import { reset as resetCapabilities } from "../../capability";
-import type { AdvisorConfigScope } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { showGitOverlay } from "../../cli/git-tui";
+import type { AdvisorConfigScope } from "@oh-my-pi/pi-tui/overlays/advisor-config-types";
 import { formatLoginIdentity } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
@@ -39,7 +38,6 @@ import {
 	getMarketplacesCacheDir,
 	getMarketplacesRegistryPath,
 	getPluginsCacheDir,
-	MarketplaceManager,
 } from "../../extensibility/plugins/marketplace";
 import { getAvailableThemes, getSymbolTheme, previewTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AgentHubOpenOptions, InteractiveModeContext, ResumeSessionOptions } from "../../modes/types";
@@ -89,29 +87,24 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
 import { getAssistantMessageLinkTargets } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
-import { type AdvisorConfigDeps, AdvisorConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { createAgentsHubDeps } from "../agents-hub-deps";
+import type { AdvisorConfigDeps } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { collapseSharedUsageReports } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import { limitMatchesActiveAccount } from "../../slash-commands/helpers/active-oauth-account";
 import { AgentHubOverlayComponent } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import { createAgentHubRuntime } from "../agent-hub-runtime";
 import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
+import { createAgentsHubDeps } from "../agents-hub-deps";
 import { COPY_SELECTOR_OVERLAY_OPTIONS, CopySelectorComponent } from "@oh-my-pi/pi-tui/overlays/copy-selector";
-import { ExtensionDashboard } from "@oh-my-pi/pi-tui/overlays/extensions/extension-dashboard";
-import { listLiveToolRecords, liveToolRecordFromSession } from "@oh-my-pi/pi-tui/overlays/extensions/live-tool-session";
-import { createExtensionDashboardRuntime } from "../components/extensions/dashboard-runtime";
 import { HistorySearchComponent } from "@oh-my-pi/pi-tui/overlays/history-search";
 import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
 import { ModelHubComponent, type ModelRoleSelectionScope } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { ModelPickerComponent } from "@oh-my-pi/pi-tui/overlays/model-picker";
-import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
-import { type ResetUsageAccount, ResetUsageSelectorComponent } from "@oh-my-pi/pi-tui/overlays/reset-usage-selector";
+import type { ResetUsageAccount } from "@oh-my-pi/pi-tui/overlays/reset-usage-selector";
 import { type BranchVariantPath, RewindSelectorComponent } from "@oh-my-pi/pi-tui/overlays/rewind-selector";
-import { SessionAccountSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-account-selector";
-import { SessionSelectorComponent, type SessionSelectorOptions } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import type { SessionSelectorOptions } from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
@@ -158,8 +151,33 @@ async function loadProviderAuthUi() {
 	};
 }
 
+const loadAdvisorConfigOverlay = () => import("@oh-my-pi/pi-tui/overlays/advisor-config");
+const loadExtensionsDashboardUi = () =>
+	Promise.all([
+		import("@oh-my-pi/pi-tui/overlays/extensions/extension-dashboard"),
+		import("@oh-my-pi/pi-tui/overlays/extensions/live-tool-session"),
+		import("../components/extensions/dashboard-runtime"),
+	]);
+const loadGitOverlayUi = () => import("../../cli/git-tui");
+const loadPluginSelectorUi = () =>
+	Promise.all([
+		import("../../extensibility/plugins/marketplace"),
+		import("@oh-my-pi/pi-tui/overlays/plugin-selector"),
+	]);
+const loadResetUsageSelectorUi = () => import("@oh-my-pi/pi-tui/overlays/reset-usage-selector");
+const loadSessionAccountSelectorUi = () => import("@oh-my-pi/pi-tui/overlays/session-account-selector");
+const loadSessionSelectorUi = () => import("@oh-my-pi/pi-tui/overlays/session-selector");
+
 /** Menus that open at most once: a repeat request focuses the open one. */
-type MenuKind = "settings" | "model-picker" | "model-hub" | "agents-dashboard" | "agent-hub" | "usage-dashboard";
+type MenuKind =
+	| "settings"
+	| "model-picker"
+	| "model-hub"
+	| "agents-dashboard"
+	| "agent-hub"
+	| "usage-dashboard"
+	| "advisor-configure"
+	| "extensions-dashboard";
 
 /** An open menu: registered when the request runs, filled once its component mounts. */
 interface OpenMenu {
@@ -466,105 +484,109 @@ export class SelectorController {
 	}
 
 	showAdvisorConfigure(): void {
+		if (this.#focusOpenMenu("advisor-configure")) return;
+		const menu = this.#claimMenu("advisor-configure");
 		const cwd = this.ctx.sessionManager.getCwd();
 		const agentDir = getAgentDir() ?? getProjectDir();
 		const initialScope: AdvisorConfigScope = "project";
 		void (async () => {
-			// "Project" scope edits the repo-root WATCHDOG.yml (the project-level file
-			// discovery walks), not the launch subdir — `getProjectDir()` is only cwd.
-			let projectDir = cwd;
 			try {
-				projectDir = vcs.repo(cwd)?.root() ?? cwd;
-			} catch {
-				projectDir = cwd;
-			}
-			const dirs = { projectDir, agentDir };
-			const initialDoc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(initialScope, dirs));
-			if (initialDoc.warnings?.length) {
-				this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(initialDoc.warnings).join("; ")}`);
-			}
-			// Fullscreen editor on the alternate screen (the /settings idiom): the
-			// overlay holds the alt buffer + mouse tracking; the transcript stays put.
-			const done = () => {
-				overlayHandle?.hide();
-				this.focusActiveEditorArea();
-				this.ctx.ui.requestRender();
-			};
-			// Label the seeded implicit-default row with the actual advisor-role model
-			// (NOT the first live advisor, which may be a named advisor from another scope).
-			const advisorRoleSel = resolveAdvisorRoleSelection(
-				this.ctx.settings,
-				this.ctx.session.modelRegistry.getAvailable(),
-			);
-			const defaultAdvisorModel = advisorRoleSel?.model;
-			const deps: AdvisorConfigDeps = {
-				getAvailableModels: () => this.ctx.session.modelRegistry.getAvailable(),
-				browserSource: createModelBrowserSource(this.ctx.settings, model =>
-					this.ctx.session.effectiveServiceTier(model),
-				),
-				defaultToolNames: ADVISOR_DEFAULT_TOOL_NAMES,
-				externalEditor: text => {
-					const command = getEditorCommand();
-					return command ? openInEditor(command, text) : Promise.resolve(null);
-				},
-				scopedModels: this.ctx.session.scopedModels,
-				availableToolNames: this.ctx.session.getAdvisorAvailableToolNames(),
-				syncBacklog: cfgAdvisorSyncBacklog.get(this.ctx.settings),
-				defaultModelLabel: defaultAdvisorModel
-					? `${defaultAdvisorModel.provider}/${defaultAdvisorModel.id}`
-					: undefined,
-			};
-			const overlay = new AdvisorConfigOverlayComponent(this.ctx.ui, deps, initialScope, initialDoc, {
-				loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
-				save: async (scope, doc) => {
-					await saveWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs), doc);
-					// Re-discover the merged roster (project + user) so the live advisors
-					// reflect cross-level precedence, not just the edited file.
-					const discovered = await discoverAdvisorConfigs(cwd, agentDir);
-					const count = this.ctx.session.applyAdvisorConfigs(
-						discovered.advisors,
-						discovered.sharedInstructions,
-						discovered.sharedMaxNotesPerUpdate,
-					);
-					this.ctx.statusLine.invalidate();
-					if (discovered.warnings.length > 0) {
-						this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(discovered.warnings).join("; ")}`);
-					}
-					this.ctx.showStatus(
-						count > 0
-							? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
-							: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
-					);
+				// "Project" scope edits the repo-root WATCHDOG.yml (the project-level file
+				// discovery walks), not the launch subdir — `getProjectDir()` is only cwd.
+				let projectDir = cwd;
+				try {
+					projectDir = vcs.repo(cwd)?.root() ?? cwd;
+				} catch {
+					projectDir = cwd;
+				}
+				const dirs = { projectDir, agentDir };
+				const initialDoc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(initialScope, dirs));
+				if (initialDoc.warnings?.length) {
+					this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(initialDoc.warnings).join("; ")}`);
+				}
+				// Fullscreen editor on the alternate screen (the /settings idiom): the
+				// overlay holds the alt buffer + mouse tracking; the transcript stays put.
+				const done = () => {
+					menu.handle?.hide();
+					this.#releaseMenu("advisor-configure", menu);
+					this.focusActiveEditorArea();
 					this.ctx.ui.requestRender();
-				},
-				close: done,
-				requestRender: () => this.ctx.ui.requestRender(),
-				notify: message => this.ctx.showStatus(message),
-				// Scope switches happen inside the overlay; the initial file's warnings
-				// were already shown above, so only newly activated files arrive here.
-				warn: message => this.ctx.showWarning(message),
-				getAdvisorStats: () => this.ctx.session.getAdvisorStats().advisors,
-				getUsageReports: async () => {
-					const reports = await this.ctx.session.fetchUsageReports?.();
-					return reports ? collapseSharedUsageReports(reports) : null;
-				},
-				getQuotaLimitFilter: (provider, sessionId) => {
-					const identity = this.ctx.session.modelRegistry.authStorage.oauth.identity(
-						provider,
-						sessionId ?? this.ctx.session.sessionId,
-					);
-					return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
-				},
-			});
-			const overlayHandle = this.ctx.ui.showOverlay(overlay, {
-				anchor: "bottom-center",
-				width: "100%",
-				maxHeight: "100%",
-				margin: 0,
-				fullscreen: true,
-			});
-			this.ctx.ui.setFocus(overlay);
-			this.ctx.ui.requestRender();
+				};
+				// Label the seeded implicit-default row with the actual advisor-role model
+				// (NOT the first live advisor, which may be a named advisor from another scope).
+				const advisorRoleSel = resolveAdvisorRoleSelection(
+					this.ctx.settings,
+					this.ctx.session.modelRegistry.getAvailable(),
+				);
+				const defaultAdvisorModel = advisorRoleSel?.model;
+				const deps: AdvisorConfigDeps = {
+					getAvailableModels: () => this.ctx.session.modelRegistry.getAvailable(),
+					browserSource: createModelBrowserSource(this.ctx.settings, model =>
+						this.ctx.session.effectiveServiceTier(model),
+					),
+					defaultToolNames: ADVISOR_DEFAULT_TOOL_NAMES,
+					externalEditor: text => {
+						const command = getEditorCommand();
+						return command ? openInEditor(command, text) : Promise.resolve(null);
+					},
+					scopedModels: this.ctx.session.scopedModels,
+					availableToolNames: this.ctx.session.getAdvisorAvailableToolNames(),
+					syncBacklog: cfgAdvisorSyncBacklog.get(this.ctx.settings),
+					defaultModelLabel: defaultAdvisorModel
+						? `${defaultAdvisorModel.provider}/${defaultAdvisorModel.id}`
+						: undefined,
+				};
+				const { AdvisorConfigOverlayComponent } = await loadAdvisorConfigOverlay();
+				const overlay = new AdvisorConfigOverlayComponent(this.ctx.ui, deps, initialScope, initialDoc, {
+					loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
+					save: async (scope, doc) => {
+						await saveWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs), doc);
+						// Re-discover the merged roster (project + user) so the live advisors
+						// reflect cross-level precedence, not just the edited file.
+						const discovered = await discoverAdvisorConfigs(cwd, agentDir);
+						const count = this.ctx.session.applyAdvisorConfigs(
+							discovered.advisors,
+							discovered.sharedInstructions,
+							discovered.sharedMaxNotesPerUpdate,
+						);
+						this.ctx.statusLine.invalidate();
+						if (discovered.warnings.length > 0) {
+							this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(discovered.warnings).join("; ")}`);
+						}
+						this.ctx.showStatus(
+							count > 0
+								? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
+								: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
+						);
+						this.ctx.ui.requestRender();
+					},
+					close: done,
+					requestRender: () => this.ctx.ui.requestRender(),
+					notify: message => this.ctx.showStatus(message),
+					// Scope switches happen inside the overlay; the initial file's warnings
+					// were already shown above, so only newly activated files arrive here.
+					warn: message => this.ctx.showWarning(message),
+					getAdvisorStats: () => this.ctx.session.getAdvisorStats().advisors,
+					getUsageReports: async () => {
+						const reports = await this.ctx.session.fetchUsageReports?.();
+						return reports ? collapseSharedUsageReports(reports) : null;
+					},
+					getQuotaLimitFilter: (provider, sessionId) => {
+						const identity = this.ctx.session.modelRegistry.authStorage.oauth.identity(
+							provider,
+							sessionId ?? this.ctx.session.sessionId,
+						);
+						return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
+					},
+				});
+				this.#mountMenu(menu, overlay, () => this.#showFullscreenMenu(overlay));
+			} catch (error) {
+				this.#releaseMenu("advisor-configure", menu);
+				this.ctx.showError(
+					`Failed to open advisor config: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				this.ctx.ui.requestRender();
+			}
 		})();
 	}
 
@@ -599,36 +621,56 @@ export class SelectorController {
 	 * Replaces /status with a unified view of all providers and extensions.
 	 */
 	async showExtensionsDashboard(): Promise<void> {
-		const dashboard = await ExtensionDashboard.create({
-			runtime: createExtensionDashboardRuntime({
-				cwd: getProjectDir(),
-				settings: this.ctx.settings,
-				extensionRoots: () => this.ctx.session.effectiveExtensionRoots,
-				mcpManager: this.ctx.mcpManager,
-				eventBus: this.ctx.eventBus,
-				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
-				browserMcpFilterEnabled: () =>
-					this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
-			}),
-			terminalHeight: this.ctx.ui.terminal.rows,
-			toolSource: {
-				getLiveTool: name => liveToolRecordFromSession(this.ctx.session, name),
-				listLiveTools: () => listLiveToolRecords(this.ctx.session),
-			},
-		});
+		if (this.#focusOpenMenu("extensions-dashboard")) return;
+		const menu = this.#claimMenu("extensions-dashboard");
+		let dashboard: { dispose(): void; onClose?: () => void; onRequestRender?: () => void } & Component;
+		try {
+			const [
+				{ ExtensionDashboard },
+				{ listLiveToolRecords, liveToolRecordFromSession },
+				{ createExtensionDashboardRuntime },
+			] = await loadExtensionsDashboardUi();
+			dashboard = await ExtensionDashboard.create({
+				runtime: createExtensionDashboardRuntime({
+					cwd: getProjectDir(),
+					settings: this.ctx.settings,
+					extensionRoots: () => this.ctx.session.effectiveExtensionRoots,
+					mcpManager: this.ctx.mcpManager,
+					eventBus: this.ctx.eventBus,
+					onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
+					browserMcpFilterEnabled: () =>
+						this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
+				}),
+				terminalHeight: this.ctx.ui.terminal.rows,
+				toolSource: {
+					getLiveTool: name => liveToolRecordFromSession(this.ctx.session, name),
+					listLiveTools: () => listLiveToolRecords(this.ctx.session),
+				},
+			});
+		} catch (error) {
+			this.#releaseMenu("extensions-dashboard", menu);
+			this.ctx.showError(
+				`Failed to open extensions dashboard: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			this.ctx.ui.requestRender();
+			return;
+		}
 		// Fullscreen dashboard on the alternate screen (the /settings idiom): the
 		// overlay borrows the terminal's alt buffer and enables mouse tracking for
 		// its lifetime, leaving the transcript untouched underneath.
-		const overlay = this.ctx.ui.showOverlay(dashboard, {
-			width: "100%",
-			maxHeight: "100%",
-			anchor: "top-left",
-			margin: 0,
-			fullscreen: true,
-		});
+		this.#mountMenu(menu, dashboard, () =>
+			this.ctx.ui.showOverlay(dashboard, {
+				width: "100%",
+				maxHeight: "100%",
+				anchor: "top-left",
+				margin: 0,
+				fullscreen: true,
+			}),
+		);
 		dashboard.onClose = () => {
 			dashboard.dispose();
-			overlay.hide();
+			menu.handle?.hide();
+			this.#releaseMenu("extensions-dashboard", menu);
 			this.focusActiveEditorArea();
 			this.ctx.ui.requestRender();
 		};
@@ -644,6 +686,7 @@ export class SelectorController {
 	 */
 	async showGitTui(revision?: string): Promise<void> {
 		try {
+			const { showGitOverlay } = await loadGitOverlayUi();
 			await showGitOverlay(this.ctx.ui, {
 				cwd: getProjectDir(),
 				revision,
@@ -1205,6 +1248,7 @@ export class SelectorController {
 	}
 
 	async showPluginSelector(mode: "install" | "uninstall" = "install"): Promise<void> {
+		const [{ MarketplaceManager }, { PluginSelectorComponent }] = await loadPluginSelectorUi();
 		const mgr = new MarketplaceManager({
 			marketplacesRegistryPath: getMarketplacesRegistryPath(),
 			installedRegistryPath: getInstalledPluginsRegistryPath(),
@@ -1968,6 +2012,7 @@ export class SelectorController {
 			this.focusActiveEditorArea();
 			this.ctx.ui.requestRender();
 		};
+		const { SessionSelectorComponent } = await loadSessionSelectorUi();
 		const selector = new SessionSelectorComponent(
 			sessions,
 			async (session: SessionInfo) => {
@@ -2454,6 +2499,7 @@ export class SelectorController {
 			return;
 		}
 
+		const { SessionAccountSelectorComponent } = await loadSessionAccountSelectorUi();
 		this.showSelector(done => {
 			const selector = new SessionAccountSelectorComponent(
 				providerName,
@@ -2507,6 +2553,7 @@ export class SelectorController {
 			);
 			return;
 		}
+		const { ResetUsageSelectorComponent } = await loadResetUsageSelectorUi();
 		this.showSelector(done => {
 			const selector = new ResetUsageSelectorComponent(
 				accounts,

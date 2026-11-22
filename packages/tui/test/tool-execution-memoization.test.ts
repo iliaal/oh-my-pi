@@ -142,6 +142,71 @@ describe("ToolExecutionComponent tool-result render memoization", () => {
 		component.updateArgs(sameArgs);
 		expect(callSpy.mock.calls.length).toBe(afterReal);
 	});
+
+	// Contract: hidden tool activity (`display.hideToolActivity: true`) skips eager
+	// call/result shaping and deep detail sanitization while hidden, then lazily
+	// sanitizes and builds the full card when toggled visible.
+	it("defers call/result shaping and detail sanitization while tool activity is hidden, then renders on reveal", () => {
+		const seenDetails: unknown[] = [];
+		const tool = {
+			name: "custom_render",
+			label: "Custom",
+			renderCall(args: { cmd?: string }): Text {
+				return new Text(`call:${args?.cmd ?? ""}`, 0, 0);
+			},
+			renderResult(result: { content: Array<{ type: string; text?: string }>; details?: unknown }): Text {
+				seenDetails.push(result.details);
+				const joined = result.content.map(c => c.text ?? "").join("");
+				const label = (result.details as { label?: string } | undefined)?.label ?? "";
+				return new Text(`shaped:${joined}|${label}`, 0, 0);
+			},
+		};
+		const callSpy = vi.spyOn(tool, "renderCall");
+		const resultSpy = vi.spyOn(tool, "renderResult");
+		const ui = { requestRender() {}, requestComponentRender() {} } as unknown as TUI;
+
+		const component = new ToolExecutionComponent(
+			"custom_render",
+			{ cmd: "hidden-cmd" },
+			{ toolActivityVisible: false },
+			tool as unknown as AgentTool,
+			ui,
+			process.cwd(),
+			"call-hidden-1",
+		);
+
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(resultSpy).toHaveBeenCalledTimes(0);
+		expect(component.render(80)).toEqual([]);
+		// Hidden active tool cards render zero rows and must not gate transcript scrollback.
+		expect(component.isTranscriptBlockFinalized()).toBe(true);
+
+		component.updateArgs({ cmd: "updated-cmd" });
+		component.setArgsComplete();
+		component.setExecutionStarted();
+		component.updateResult(
+			{
+				content: [{ type: "text", text: "OK" }],
+				details: { label: "raw\x1b[31m-ansi\x1b[0m" },
+			},
+			false,
+		);
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(resultSpy).toHaveBeenCalledTimes(0);
+		expect(component.render(80)).toEqual([]);
+
+		component.setToolActivityVisible(true);
+		expect(resultSpy).toHaveBeenCalledTimes(1);
+		const frame = stripVTControlCharacters(component.render(80).join("\n"));
+		expect(frame).toContain("shaped:OK|raw-ansi");
+		expect((seenDetails[0] as { label?: string } | undefined)?.label).toBe("raw-ansi");
+
+		// Re-hiding clears built display; revealing again rebuilds accurately.
+		component.setToolActivityVisible(false);
+		expect(component.render(80)).toEqual([]);
+		component.setToolActivityVisible(true);
+		expect(stripVTControlCharacters(component.render(80).join("\n"))).toContain("shaped:OK|raw-ansi");
+	});
 	// Regression: freezing a backgrounded task (seal()) flips #backgroundTaskFrozen,
 	// which the render context consumes (context.frozen) — so it must be in the memo
 	// key. The bug: the key omitted it, so once the display was built seal()'s

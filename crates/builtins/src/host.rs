@@ -2008,6 +2008,12 @@ pub fn panic_scope_active() -> bool {
 
 static RAYON_GLOBAL_POOL_AVAILABLE: AtomicBool = AtomicBool::new(!cfg!(target_os = "windows"));
 
+/// Upper bound on lazily-initialized Rayon global threads on non-Windows hosts
+/// unless `RAYON_NUM_THREADS` overrides it. Bounds per-thread stack and glibc
+/// arena fan-out on high-core machines without blocking parallel bursts.
+#[cfg(not(target_os = "windows"))]
+const UNIX_RAYON_MAX_THREADS: usize = 6;
+
 /// Records whether utility builtins may use Rayon's process-global worker pool
 /// without risking lazy initialization under Windows commit pressure.
 pub fn set_rayon_global_pool_available(available: bool) {
@@ -2015,8 +2021,41 @@ pub fn set_rayon_global_pool_available(available: bool) {
 }
 
 /// Whether utility builtins may enter Rayon's process-global worker pool.
+///
+/// On non-Windows hosts this lazily caps the global pool on first parallel use
+/// so processes that never enter Rayon spawn zero Rayon threads, and processes
+/// that do stay bounded instead of spawning one worker per logical CPU.
 #[must_use]
 pub fn rayon_global_pool_available() -> bool {
+	if !RAYON_GLOBAL_POOL_AVAILABLE.load(Ordering::SeqCst) {
+		return false;
+	}
+	#[cfg(not(target_os = "windows"))]
+	{
+		static CONFIGURED: std::sync::Once = std::sync::Once::new();
+		CONFIGURED.call_once(|| {
+			let env_threads = std::env::var("RAYON_NUM_THREADS")
+				.ok()
+				.and_then(|raw| raw.trim().parse::<usize>().ok())
+				.filter(|&n| n > 0);
+			let threads = env_threads.unwrap_or_else(|| {
+				std::thread::available_parallelism()
+					.map_or(1, |n| n.get())
+					.clamp(1, UNIX_RAYON_MAX_THREADS)
+			});
+			if let Err(err) = rayon::ThreadPoolBuilder::new()
+				.num_threads(threads)
+				.build_global()
+			{
+				// `GlobalPoolAlreadyInitialized` has no underlying OS error; an
+				// underlying source means worker thread creation failed and
+				// `rayon::global_registry()` would panic if entered.
+				if std::error::Error::source(&err).is_some() {
+					RAYON_GLOBAL_POOL_AVAILABLE.store(false, Ordering::SeqCst);
+				}
+			}
+		});
+	}
 	RAYON_GLOBAL_POOL_AVAILABLE.load(Ordering::SeqCst)
 }
 

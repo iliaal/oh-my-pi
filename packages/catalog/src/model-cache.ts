@@ -395,6 +395,7 @@ function closeSharedDb(): void {
  */
 export function closeModelCache(): void {
 	if (sharedDbPath) invalidateReadPath(sharedDbPath);
+	parsedPayloads.clear();
 	closeSharedDb();
 }
 

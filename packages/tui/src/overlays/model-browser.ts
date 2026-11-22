@@ -16,7 +16,7 @@ import {
 	getModelPricingStatus,
 	modelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
-import { modelKind, type ModelKind, type ModelPricingStatus } from "@oh-my-pi/pi-catalog/types";
+import { modelKind, type ModelPricingStatus } from "@oh-my-pi/pi-catalog/types";
 import type { Component } from "../tui";
 import { FuzzyCorpus, FuzzyQuery, FuzzyText, fuzzyRank } from "../fuzzy";
 import { Input } from "../components/input";
@@ -57,77 +57,31 @@ import type { NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { sameItems } from "../native/memo";
 import { plainText } from "../native/spans";
 
-/** Canonical display ordering of built-in model roles. */
-export type ModelRole =
-	| "default"
-	| "smol"
-	| "slow"
-	| "vision"
-	| "plan"
-	| "commit"
-	| "tiny"
-	| "memory"
-	| "task"
-	| "advisor"
-	| "widget"
-	| "image"
-	| "web"
-	| "speech"
-	| "dictation"
-	| "judge";
-export const MODEL_ROLE_IDS: ModelRole[] = [
-	"default",
-	"smol",
-	"slow",
-	"vision",
-	"plan",
-	"commit",
-	"tiny",
-	"memory",
-	"task",
-	"advisor",
-	"widget",
-	"image",
-	"web",
-	"speech",
-	"dictation",
-	"judge",
-];
-export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
-	"default",
-	"smol",
-	"slow",
-	"vision",
-	"plan",
-	"commit",
-	"tiny",
-	"memory",
-	"task",
-	"advisor",
-	"widget",
-];
-export const KIND_ROLE_IDS: ModelRole[] = ["image", "web", "speech", "dictation", "judge"];
+import {
+	CHAT_MODEL_ROLE_IDS,
+	KIND_ROLE_IDS,
+	MODEL_ROLE_IDS,
+	type ModelBrowserRegistry,
+	type ModelBrowserRoleInfo,
+	type ModelRole,
+	type ModelRoleLookup,
+} from "./model-roles-schema";
+
+export {
+	CHAT_MODEL_ROLE_IDS,
+	KIND_ROLE_IDS,
+	MODEL_ROLE_IDS,
+	type ModelBrowserRegistry,
+	type ModelBrowserRoleInfo,
+	type ModelRole,
+	type ModelRoleLookup,
+};
 
 /** Measured model performance shown in browser rows. */
 export interface ModelBrowserPerf {
 	samples: number;
 	tps: number;
 	ttftMs: number | null;
-}
-
-/** Role metadata shown in model selectors. */
-export interface ModelBrowserRoleInfo {
-	tag?: string;
-	name: string;
-	color?: ThemeColor;
-	hidden?: boolean;
-	section: "chat" | "kind";
-	accepts(model: Model): boolean;
-}
-
-/** Role lookup used for scoped model resolution. */
-export interface ModelRoleLookup {
-	getModelRole(role: string): string | undefined;
 }
 
 /** Resolved selector metadata required by model overlays. */
@@ -173,13 +127,6 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	resolveRoleValue(value: string | undefined, models: Model[], roleLookup?: ModelRoleLookup): ResolvedModelRoleValue;
 	/** Auto-compaction point for `model`; absent hosts show no compaction row in the preview. */
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
-}
-
-/** Read-only catalog surface consumed by model browsers. */
-export interface ModelBrowserRegistry {
-	getError(): unknown;
-	getAvailable(kind?: ModelKind | "all"): Model[];
-	getAll(kind?: ModelKind | "all"): Model[];
 }
 
 /** One selectable row. `selector` is a canonical model key or host-specific virtual key. */

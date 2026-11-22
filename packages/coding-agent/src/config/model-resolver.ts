@@ -587,7 +587,8 @@ export interface ModelMatchPreferences {
 }
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
-type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>;
+type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
+	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels" | "getAvailableForProviders">>;
 type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
 type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
@@ -2260,11 +2261,58 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	}
 
 	const scoped = { ...options, cliModel };
+	const trimmedCliModel = cliModel.trim();
+	const disabled = disabledProviderIds(settings);
+
+	// Fast path for explicit provider-qualified CLI selectors (`--provider p --model id`
+	// or `--model p/id[:level]`): resolve against that single provider instead of
+	// materializing all ~78 bundled providers and ~5k models at startup.
+	if (!preferredModels) {
+		let fastProvider = cliProvider?.trim();
+		if (
+			!fastProvider &&
+			modelRoleAliasPrefixLength(trimmedCliModel) === undefined &&
+			settings?.getModelRole(splitThinkingSuffix(trimmedCliModel, -1, MAX_THINKING_SUFFIX_OPTIONS).base) ===
+				undefined
+		) {
+			const slashIndex = trimmedCliModel.indexOf("/");
+			if (slashIndex > 0) fastProvider = trimmedCliModel.slice(0, slashIndex);
+		}
+		if (fastProvider && modelRegistry.getProviderModels && modelRegistry.getAvailableForProviders) {
+			const providerAll = modelRegistry.getProviderModels(fastProvider).filter(model => modelKind(model) === "chat");
+			if (providerAll.length > 0) {
+				const enabledAll =
+					disabled.size === 0 ? providerAll : providerAll.filter(model => !disabled.has(model.provider));
+				if (enabledAll.length === 0) {
+					if (cliProvider) {
+						const blocked = providerAll.find(
+							model => model.provider.toLowerCase() === cliProvider.toLowerCase(),
+						)?.provider;
+						if (blocked !== undefined && disabled.has(blocked)) {
+							return {
+								model: undefined,
+								selector: undefined,
+								thinkingLevel: undefined,
+								warning: undefined,
+								error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${trimmedCliModel}".`,
+								disabledProvider: blocked,
+							};
+						}
+					}
+				} else {
+					const enabledProviders = new Set(enabledAll.map(model => model.provider));
+					const providerAvail = modelRegistry.getAvailableForProviders(enabledProviders);
+					const fastResult = resolveCliModelInScope(scoped, { all: enabledAll, available: providerAvail });
+					if (fastResult.model && !fastResult.error) return fastResult;
+				}
+			}
+		}
+	}
+
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
 		available: preferredModels ?? modelRegistry.getAvailable(),
 	};
-	const disabled = disabledProviderIds(settings);
 	if (disabled.size === 0) return resolveCliModelInScope(scoped, scope);
 
 	const enabled = resolveCliModelInScope(scoped, {

@@ -8,31 +8,13 @@
  *   tool's result `details.replies` ({@link toolResultReplies}); transcripts draw each
  *   one as a prose block after the call ({@link replyDisplayMessage}).
  */
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ImageBudget } from "../components/image";
-import { internalUrlSchemeSpec, internalUrlSchemeSpecs, splitUrlScheme } from "../tools/url-scheme-host";
 import { AssistantMessageComponent } from "./assistant-message";
+import { isReplyWrite, replyDisplayMessage, toolResultReplies } from "./reply-write-helpers";
 import type { ToolExecutionHandle, ToolResultFrame } from "./tool-execution";
 
-/**
- * Whether a `toolName` call writes to a reply URL. `undefined` while streamed args cannot tell yet:
- * no path so far, or a path that could still grow into a reply URL (`ou`, `out:/`). Callers holding
- * final args treat `undefined` as `false`.
- */
-export function isReplyWrite(toolName: string, args: unknown): boolean | undefined {
-	if (toolName !== "write") return false;
-	if (!isRecord(args)) return undefined;
-	const target = typeof args.path === "string" ? args.path : args.file_path;
-	if (typeof target !== "string") return undefined;
-	const url = splitUrlScheme(target);
-	if (url) return internalUrlSchemeSpec(url.scheme)?.write?.scope === "reply";
-	const lower = target.toLowerCase();
-	for (const [scheme, spec] of internalUrlSchemeSpecs()) {
-		if (spec.write?.scope === "reply" && `${scheme}://`.startsWith(lower)) return undefined;
-	}
-	return false;
-}
+export { isReplyWrite, replyDisplayMessage, toolResultReplies };
 
 /** Display options of a reply block; the rest of its presentation follows the assistant prose defaults. */
 export interface ReplyWriteOptions {
@@ -41,36 +23,6 @@ export interface ReplyWriteOptions {
 	readonly imageBudget?: ImageBudget;
 	/** Resolved local destinations of Markdown links, as for assistant text. */
 	readonly linkTargets?: ReadonlyMap<string, string>;
-}
-
-const NO_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-/** Replies a tool result carries in `details.replies` (text its commands wrote to a reply URL), oldest first. */
-export function toolResultReplies(details: unknown): readonly string[] {
-	if (!isRecord(details) || !Array.isArray(details.replies)) return [];
-	return details.replies.filter((reply): reply is string => typeof reply === "string");
-}
-
-/** Assistant message drawing reply text. No provider turn backs it, so its identity fields stay empty. */
-export function replyDisplayMessage(text: string, errorMessage?: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "",
-		provider: "",
-		model: "",
-		usage: NO_USAGE,
-		stopReason: errorMessage === undefined ? "stop" : "error",
-		errorMessage,
-		timestamp: 0,
-	};
 }
 
 /**

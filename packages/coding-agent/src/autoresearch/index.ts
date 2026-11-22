@@ -5,7 +5,11 @@ import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ExtensionContext, ExtensionFactory } from "../extensibility/extensions";
 import commandResumeTemplate from "./command-resume.md" with { type: "text" };
-import { createDashboardController } from "@oh-my-pi/pi-tui/apps/autoresearch-dashboard";
+import type {
+	AutoresearchDashboardHost,
+	AutoresearchDashboardRuntime,
+	DashboardController,
+} from "@oh-my-pi/pi-tui/apps/autoresearch-dashboard";
 import { currentResults, findBaselineMetric, findBaselineRunNumber } from "@oh-my-pi/pi-tui/apps/autoresearch-data";
 import { ensureAutoresearchBranch } from "./git";
 import { formatNum } from "@oh-my-pi/pi-tui/tools/autoresearch";
@@ -29,9 +33,82 @@ import type { ExperimentResult } from "@oh-my-pi/pi-tui/tools/autoresearch";
 
 const EXPERIMENT_TOOL_NAMES = ["init_experiment", "run_experiment", "log_experiment", "update_notes"];
 
+const loadAutoresearchDashboard = () => import("@oh-my-pi/pi-tui/apps/autoresearch-dashboard");
+
+function createLazyDashboardController(): DashboardController {
+	let inner: DashboardController | undefined;
+	let loading: Promise<DashboardController> | undefined;
+	let pendingWidget: { ctx: AutoresearchDashboardHost; runtime: AutoresearchDashboardRuntime } | undefined;
+	let clearedEpoch = 0;
+
+	const ensureInner = (): Promise<DashboardController> => {
+		if (inner) return Promise.resolve(inner);
+		loading ??= loadAutoresearchDashboard()
+			.then(mod => {
+				inner = mod.createDashboardController();
+				return inner;
+			})
+			.catch(error => {
+				loading = undefined;
+				throw error;
+			});
+		return loading;
+	};
+
+	return {
+		clear(ctx): void {
+			clearedEpoch++;
+			pendingWidget = undefined;
+			if (inner) {
+				inner.clear(ctx);
+			} else if (ctx.hasUI) {
+				ctx.ui.setWidget("autoresearch", undefined);
+			}
+		},
+		requestRender(): void {
+			inner?.requestRender();
+		},
+		async showOverlay(ctx, runtime): Promise<void> {
+			const epoch = clearedEpoch;
+			const controller = await ensureInner();
+			if (epoch !== clearedEpoch) return;
+			return controller.showOverlay(ctx, runtime);
+		},
+		updateWidget(ctx, runtime): void {
+			if (inner) {
+				inner.updateWidget(ctx, runtime);
+				return;
+			}
+			const hasActivity =
+				runtime.autoresearchMode ||
+				runtime.state.results.length > 0 ||
+				runtime.runningExperiment !== null ||
+				runtime.lastRunSummary !== null;
+			if (!hasActivity) {
+				pendingWidget = undefined;
+				if (ctx.hasUI) ctx.ui.setWidget("autoresearch", undefined);
+				return;
+			}
+			const epoch = clearedEpoch;
+			pendingWidget = { ctx, runtime };
+			void ensureInner()
+				.then(controller => {
+					const latest = pendingWidget;
+					if (!latest || epoch !== clearedEpoch) return;
+					pendingWidget = undefined;
+					controller.updateWidget(latest.ctx, latest.runtime);
+				})
+				.catch(error => {
+					if (epoch === clearedEpoch) pendingWidget = undefined;
+					logger.warn("Failed to load autoresearch dashboard", { error: String(error) });
+				});
+		},
+	};
+}
+
 export const createAutoresearchExtension: ExtensionFactory = api => {
 	const runtimeStore = createRuntimeStore();
-	const dashboard = createDashboardController();
+	const dashboard = createLazyDashboardController();
 
 	const getSessionKey = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const getRuntime = (ctx: ExtensionContext): AutoresearchRuntime => runtimeStore.ensure(getSessionKey(ctx));

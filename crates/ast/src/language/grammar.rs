@@ -12,9 +12,9 @@
 //!
 //! Only lexing runs in wasm: tree-sitter copies the parse tables into native
 //! memory, so the resulting trees are ordinary native trees. A parser needs a
-//! [`WasmStore`] to run a wasm grammar; [`parse`] keeps one per thread,
-//! replacing it after [`WASM_STORE_BYTE_BUDGET`], and every parse in this crate
-//! goes through it.
+//! [`WasmStore`] to run a wasm grammar; [`parse`] borrows one from a bounded
+//! process-wide pool, replacing it after [`WASM_STORE_BYTE_BUDGET`], and every
+//! parse in this crate goes through it.
 //!
 //! `LanguageExt::get_ts_language` and `LanguageExt::ast_grep` panic for a wasm
 //! grammar that is not installed, like ast-grep's own parse failures. Entry
@@ -22,7 +22,7 @@
 //! [`GrammarError::NotInstalled`] as "no tree" or report it.
 
 #[cfg(feature = "wasm")]
-use std::{cell::RefCell, sync::LazyLock};
+use std::sync::LazyLock;
 use std::{
 	error::Error,
 	fmt,
@@ -109,18 +109,25 @@ static GRAMMAR_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// every thread needing the grammar would otherwise repeat.
 static LOAD_LOCK: Mutex<()> = Mutex::new(());
 
-/// Source bytes a thread's wasm store may parse before [`parse`] replaces it.
+/// Source bytes a pooled wasm store may parse before [`parse`] retires it.
 ///
 /// tree-sitter 0.25 looks up the wasm function on every scanner call
 /// (`ts_wasm_store__call` → `wasmtime_table_get`), and wasmtime 29 registers
 /// each looked-up function in the store until the store is dropped: about 32
-/// bytes per byte of lexed source. Reusing one store per thread forever let a
-/// worker that repeatedly parsed a 2.5 MB C# file grow that registry until a
-/// 40 GiB reallocation aborted the process (issue #16067). Past this budget
-/// the store is dropped and a fresh one is built, bounding each thread's store
-/// to roughly 128 MiB plus the source of a single parse.
+/// bytes per byte of lexed source. Reusing one store forever let a worker that
+/// repeatedly parsed a 2.5 MB C# file grow that registry until a 40 GiB
+/// reallocation aborted the process (issue #16067), and keeping a 4 MiB budget
+/// per worker thread let PHP/wasm workloads pin 128 MiB across every Tokio/FS
+/// worker thread indefinitely. Pooling at most [`MAX_POOLED_WASM_PARSERS`]
+/// stores with a 512 KiB budget bounds each store to roughly 16 MiB plus one
+/// parse, and [`release_idle_wasm_parsers`] drops them once native work goes
+/// quiet.
 #[cfg(feature = "wasm")]
-const WASM_STORE_BYTE_BUDGET: usize = 4 << 20;
+const WASM_STORE_BYTE_BUDGET: usize = 512 << 10;
+
+/// Maximum idle wasm parsers kept across threads for burst reuse.
+#[cfg(feature = "wasm")]
+const MAX_POOLED_WASM_PARSERS: usize = 2;
 
 /// A wasm-capable parser and the source bytes its store has parsed so far.
 #[cfg(feature = "wasm")]
@@ -130,11 +137,27 @@ struct WasmParser {
 }
 
 #[cfg(feature = "wasm")]
-thread_local! {
-	/// Parser holding a wasm store. Creating a store instantiates
-	/// tree-sitter's wasm C library, so each thread reuses one until it has
-	/// parsed [`WASM_STORE_BYTE_BUDGET`] bytes.
-	static WASM_PARSER: RefCell<Option<WasmParser>> = const { RefCell::new(None) };
+static WASM_PARSERS: Mutex<Vec<WasmParser>> = Mutex::new(Vec::new());
+
+/// Drops every idle pooled wasm parser so its wasmtime store pages can be
+/// returned to the OS. Returns `true` when at least one store was dropped.
+#[cfg(feature = "wasm")]
+pub fn release_idle_wasm_parsers() -> bool {
+	let dropped = {
+		let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
+		if pool.is_empty() {
+			return false;
+		}
+		std::mem::take(&mut *pool)
+	};
+	drop(dropped);
+	true
+}
+
+/// No-op when compiled without wasm grammar support.
+#[cfg(not(feature = "wasm"))]
+pub const fn release_idle_wasm_parsers() -> bool {
+	false
 }
 
 /// Sets the directory wasm grammars are read from (`<dir>/<file>`).
@@ -224,7 +247,7 @@ fn test_stand_in(language: &str) -> Option<Language> {
 	})
 }
 
-/// Parses `source` as `language`, on this thread's wasm-capable parser when
+/// Parses `source` as `language`, using a pooled wasm-capable parser when
 /// `language` is a wasm grammar.
 ///
 /// `old_tree`, when given, must already carry a [`Tree::edit`] describing the
@@ -232,8 +255,8 @@ fn test_stand_in(language: &str) -> Option<Language> {
 /// subtrees.
 ///
 /// # Errors
-/// When the parser rejects `language` (incompatible ABI) or the thread's wasm
-/// store cannot be created.
+/// When the parser rejects `language` (incompatible ABI) or a wasm store cannot
+/// be created.
 pub fn parse(language: &Language, source: &str, old_tree: Option<&Tree>) -> Result<Option<Tree>> {
 	#[cfg(feature = "wasm")]
 	if language.is_wasm() {
@@ -246,23 +269,34 @@ pub fn parse(language: &Language, source: &str, old_tree: Option<&Tree>) -> Resu
 
 #[cfg(feature = "wasm")]
 fn parse_wasm(language: &Language, source: &str, old_tree: Option<&Tree>) -> Result<Option<Tree>> {
-	WASM_PARSER.with_borrow_mut(|slot| {
-		let mut wasm = match slot.take() {
-			Some(wasm) if wasm.parsed < WASM_STORE_BYTE_BUDGET => wasm,
-			_ => {
-				let mut parser = Parser::new();
-				parser.set_wasm_store(WasmStore::new(&ENGINE).context("creating a wasm store")?)?;
-				WasmParser { parser, parsed: 0 }
-			},
-		};
-		let tree = wasm
-			.parser
-			.set_language(language)
-			.map(|()| wasm.parser.parse(source, old_tree));
-		wasm.parsed += source.len();
-		*slot = Some(wasm);
-		Ok(tree?)
-	})
+	let pooled = {
+		let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut found = None;
+		while let Some(candidate) = pool.pop() {
+			if candidate.parsed < WASM_STORE_BYTE_BUDGET {
+				found = Some(candidate);
+				break;
+			}
+		}
+		found
+	};
+	let mut wasm = if let Some(wasm) = pooled {
+		wasm
+	} else {
+		let mut parser = Parser::new();
+		parser.set_wasm_store(WasmStore::new(&ENGINE).context("creating a wasm store")?)?;
+		WasmParser { parser, parsed: 0 }
+	};
+	wasm.parser.set_language(language)?;
+	let tree = wasm.parser.parse(source, old_tree);
+	wasm.parsed += source.len();
+	if wasm.parsed < WASM_STORE_BYTE_BUDGET {
+		let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
+		if pool.len() < MAX_POOLED_WASM_PARSERS {
+			pool.push(wasm);
+		}
+	}
+	Ok(tree)
 }
 
 #[cfg(all(test, feature = "wasm"))]
@@ -295,8 +329,15 @@ mod tests {
 		.parsed
 	}
 
+	/// Serializes tests that inspect the process-global [`WASM_PARSERS`] pool so
+	/// parallel execution under `cargo test` cannot race pool assertions.
+	static TEST_POOL_LOCK: Mutex<()> = Mutex::new(());
+
 	#[test]
 	fn wasm_grammar_parses_once_its_module_is_installed() {
+		let _guard = TEST_POOL_LOCK
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
 		let dir = std::env::temp_dir().join(format!("pi-ast-grammars-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).expect("create grammar dir");
 		set_grammar_dir(dir.clone());
@@ -330,20 +371,23 @@ mod tests {
 		std::fs::remove_dir_all(dir).ok();
 	}
 
-	/// Languages instantiated in this thread's wasm store, read without
-	/// replacing the store.
+	/// Languages instantiated in the pooled wasm store, read without replacing
+	/// the store.
 	fn wasm_store_language_count() -> usize {
-		WASM_PARSER.with_borrow_mut(|slot| {
-			let parser = &mut slot.as_mut().expect("parser kept").parser;
-			let store = parser.take_wasm_store().expect("parser has a store");
-			let count = store.language_count();
-			parser.set_wasm_store(store).expect("store goes back");
-			count
-		})
+		let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
+		let parser = &mut pool.last_mut().expect("parser kept").parser;
+		let store = parser.take_wasm_store().expect("parser has a store");
+		let count = store.language_count();
+		parser.set_wasm_store(store).expect("store goes back");
+		count
 	}
 
 	#[test]
 	fn wasm_parser_retires_its_store_after_the_budget() {
+		let _guard = TEST_POOL_LOCK
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		release_idle_wasm_parsers();
 		let language = WasmStore::new(&ENGINE)
 			.expect("create store")
 			.load_language(INI.symbol, INI_WASM)
@@ -356,8 +400,9 @@ mod tests {
 
 		// Mark the current store with a second instance, then exhaust its budget.
 		// The marker must stay alive: a dropped language no longer counts.
-		let _marker = WASM_PARSER.with_borrow_mut(|slot| {
-			let wasm = slot.as_mut().expect("parser kept");
+		let _marker = {
+			let mut pool = WASM_PARSERS.lock().unwrap_or_else(PoisonError::into_inner);
+			let wasm = pool.last_mut().expect("parser kept");
 			let mut store = wasm.parser.take_wasm_store().expect("parser has a store");
 			let marker = store
 				.load_language(INI.symbol, INI_WASM)
@@ -365,7 +410,7 @@ mod tests {
 			wasm.parser.set_wasm_store(store).expect("store goes back");
 			wasm.parsed = WASM_STORE_BYTE_BUDGET;
 			marker
-		});
+		};
 		assert_eq!(wasm_store_language_count(), 2);
 
 		let tree = parse(&language, SOURCE, None)
@@ -373,7 +418,19 @@ mod tests {
 			.expect("tree");
 		assert!(!tree.root_node().has_error(), "the replacement store runs the wasm grammar");
 		assert_eq!(wasm_store_language_count(), 1, "the exhausted store was dropped, not reused");
-		let parsed = WASM_PARSER.with_borrow(|slot| slot.as_ref().expect("parser kept").parsed);
+		let parsed = WASM_PARSERS
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.last()
+			.expect("parser kept")
+			.parsed;
 		assert_eq!(parsed, SOURCE.len());
+
+		assert!(release_idle_wasm_parsers(), "idle release drops pooled wasm parsers");
+		assert!(!release_idle_wasm_parsers(), "second idle release is a no-op");
+		let tree = parse(&language, SOURCE, None)
+			.expect("parse runs after idle release")
+			.expect("tree");
+		assert!(!tree.root_node().has_error());
 	}
 }

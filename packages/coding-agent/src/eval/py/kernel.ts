@@ -23,7 +23,7 @@ import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
 import type { ShadowPlan } from "../speculation/types";
 import { PYTHON_PRELUDE } from "./prelude";
-import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
+import RUNNER_SCRIPT_PATH from "./runner.py" with { type: "file" };
 import {
 	enumeratePythonRuntimes,
 	filterEnv,
@@ -362,7 +362,11 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		// Windows, and a decode error in CPython's pipe reader thread yields `stdout=None`.
 		spawnEnv.PYTHONUTF8 = "1";
 
-		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
+		const resolvedRunnerPath = path.isAbsolute(RUNNER_SCRIPT_PATH)
+			? RUNNER_SCRIPT_PATH
+			: path.resolve(import.meta.dir, RUNNER_SCRIPT_PATH);
+		const runnerScript = await Bun.file(resolvedRunnerPath).text();
+		const scriptPath = await stageRunnerScript("omp-python-runner", "py", runnerScript);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
 
 		const proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {

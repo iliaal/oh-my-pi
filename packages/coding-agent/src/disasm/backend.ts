@@ -1,8 +1,20 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import binjaWorker from "../binja/worker.py" with { type: "text" };
-import ghidraWorker from "../ghidra/worker.py" with { type: "text" };
-import idaWorker from "../ida/worker.py" with { type: "text" };
+import binjaWorkerPath from "../binja/worker.py" with { type: "file" };
+import ghidraWorkerPath from "../ghidra/worker.py" with { type: "file" };
+import idaWorkerPath from "../ida/worker.py" with { type: "file" };
+
+const workerScriptCache = new Map<string, string>();
+function readWorkerScript(filePath: string): string {
+	const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve(import.meta.dir, filePath);
+	let cached = workerScriptCache.get(resolvedPath);
+	if (cached === undefined) {
+		cached = fs.readFileSync(resolvedPath, "utf8");
+		workerScriptCache.set(resolvedPath, cached);
+	}
+	return cached;
+}
 
 /** Every backend id; handle hosts, unit params and eval arguments validate against this list. */
 export const DISASM_BACKEND_IDS = ["ida", "ghidra", "binja"] as const;
@@ -53,7 +65,9 @@ export const DISASM_BACKENDS: Record<DisasmBackendId, DisasmBackend> = {
 			const ext = path.extname(p).toLowerCase();
 			return ext === ".i64" || ext === ".idb";
 		},
-		workerScript: idaWorker,
+		get workerScript(): string {
+			return readWorkerScript(idaWorkerPath);
+		},
 		workerStageDir: "omp-ida-worker",
 		interrupt: "signal",
 		projectAlias: false,
@@ -66,7 +80,9 @@ export const DISASM_BACKENDS: Record<DisasmBackendId, DisasmBackend> = {
 		databaseExt: ".gpr",
 		databaseName: () => "omp.gpr",
 		isDatabasePath: () => false,
-		workerScript: ghidraWorker,
+		get workerScript(): string {
+			return readWorkerScript(ghidraWorkerPath);
+		},
 		workerStageDir: "omp-ghidra-worker",
 		interrupt: "frame",
 		projectAlias: true,
@@ -78,7 +94,9 @@ export const DISASM_BACKENDS: Record<DisasmBackendId, DisasmBackend> = {
 		databaseExt: ".bndb",
 		databaseName: name => `${name}.bndb`,
 		isDatabasePath: p => path.extname(p).toLowerCase() === ".bndb",
-		workerScript: binjaWorker,
+		get workerScript(): string {
+			return readWorkerScript(binjaWorkerPath);
+		},
 		workerStageDir: "omp-binja-worker",
 		interrupt: "signal",
 		projectAlias: false,

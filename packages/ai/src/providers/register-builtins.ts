@@ -4,7 +4,15 @@
 
 import type { CompatOf } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
-import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	OptionsForApi,
+	SimpleStreamOptions,
+} from "../types";
 import { type AbortSourceTracker, createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream as EventStreamImpl } from "../utils/event-stream";
 import {
@@ -16,6 +24,10 @@ import {
 } from "../utils/idle-iterator";
 import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
+import type { FactoryDroidOptions } from "./factory-droid";
+import type { GitLabDuoWorkflowOptions } from "./gitlab-duo-workflow";
+import type { KimiOptions } from "./kimi";
+import type { SyntheticOptions } from "./synthetic";
 
 type ProviderStream<TApi extends Api> = (
 	model: Model<TApi>,
@@ -336,4 +348,79 @@ export const streamBedrock = createLazyProviderStream(
 	(builtin): ProviderStream<"bedrock-converse-stream"> =>
 		(model, context, options) =>
 			(bedrockStreamOverride ?? builtin.streamBedrock)(model, context, options),
+);
+
+function createLazyPassthroughStream<TModule, TModel extends Model<Api>, TOptions>(
+	load: () => Promise<TModule>,
+	invoke: (mod: TModule, model: TModel, context: Context, options: TOptions) => AsyncIterable<AssistantMessageEvent>,
+	propagateFailure = false,
+): (model: TModel, context: Context, options: TOptions) => EventStreamImpl {
+	return (model, context, options) => {
+		const outer = new EventStreamImpl();
+		void (async () => {
+			try {
+				const mod = await load();
+				const source = invoke(mod, model, context, options);
+				for await (const event of source) {
+					outer.push(event);
+				}
+				if (hasFinalResult(source)) {
+					outer.end(await source.result());
+				} else {
+					outer.end();
+				}
+			} catch (error) {
+				if (propagateFailure) {
+					outer.fail(error);
+					return;
+				}
+				const signal = (options as { signal?: AbortSignal } | undefined)?.signal;
+				const stopReason = signal?.aborted ? "aborted" : "error";
+				const message = createProviderStreamError(model, error, stopReason);
+				outer.push({ type: "error", reason: stopReason, error: message });
+				outer.end(message);
+			}
+		})();
+		return outer;
+	};
+}
+
+/** Stream Factory Droid lazily; its module handles its own transport and timeouts. */
+export const streamFactoryDroid = createLazyPassthroughStream(
+	() => import("./factory-droid"),
+	(mod, model: Model<"factory-droid-agent">, context, options: FactoryDroidOptions) =>
+		mod.streamFactoryDroid(model, context, options),
+);
+
+/** Stream GitLab Duo lazily; its module delegates to Anthropic/OpenAI streams. */
+export const streamGitLabDuo = createLazyPassthroughStream(
+	() => import("./gitlab-duo"),
+	(mod, model: Model<Api>, context, options?: SimpleStreamOptions) => mod.streamGitLabDuo(model, context, options),
+);
+
+/** Stream GitLab Duo Workflow lazily; its module manages its own WebSocket action bridge. */
+export const streamGitLabDuoWorkflow = createLazyPassthroughStream(
+	() => import("./gitlab-duo-workflow"),
+	(mod, model: Model<"gitlab-duo-agent">, context, options: GitLabDuoWorkflowOptions) =>
+		mod.streamGitLabDuoWorkflow(model, context, options),
+);
+
+/** Stream Kimi Code lazily; its shim delegates to Anthropic/OpenAI streams. */
+export const streamKimi = createLazyPassthroughStream(
+	() => import("./kimi"),
+	(mod, model: Model<"openai-completions">, context, options?: KimiOptions) => mod.streamKimi(model, context, options),
+);
+
+/** Stream Synthetic lazily; its shim delegates to Anthropic/OpenAI streams. */
+export const streamSynthetic = createLazyPassthroughStream(
+	() => import("./synthetic"),
+	(mod, model: Model<"openai-completions">, context, options?: SyntheticOptions) =>
+		mod.streamSynthetic(model, context, options),
+);
+
+/** Stream through an `omp auth-gateway` over the pi-native protocol lazily, preserving gateway rejections. */
+export const streamPiNative = createLazyPassthroughStream(
+	() => import("./pi-native-client"),
+	(mod, model: Model<Api>, context, options?: SimpleStreamOptions) => mod.streamPiNative(model, context, options),
+	true,
 );

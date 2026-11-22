@@ -29,7 +29,7 @@ import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import { cfgTaskWorkerThreads } from "../task/settings";
+import { cfgTaskAgentIdleTtlMs, cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
 import type { MainThreadLink, SubagentWorkerInit } from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
@@ -336,7 +336,7 @@ export interface SubagentWorkerPoolOptions {
 	/** Live upper bound on workers, read on every placement (0 keeps every run on the main thread). */
 	readonly maxWorkers: () => number;
 	/** How long a worker without runs or resident sessions lives on before it terminates; default 60s. */
-	readonly idleMs?: number;
+	readonly idleMs?: number | (() => number);
 	/** Concurrency at which the first worker is allowed; default {@link SUBAGENT_WORKER_THRESHOLD}. */
 	readonly threshold?: number;
 	/**
@@ -524,10 +524,14 @@ export class SubagentWorkerPool {
 			this.#idleTimers.delete(worker.threadId);
 		}
 		if (worker.load > 0 || !worker.alive) return;
+		const idleMs =
+			typeof this.#options.idleMs === "function"
+				? this.#options.idleMs()
+				: (this.#options.idleMs ?? DEFAULT_IDLE_MS);
 		const idle = setTimeout(() => {
 			this.#idleTimers.delete(worker.threadId);
 			if (worker.load === 0) worker.terminate("idle");
-		}, this.#options.idleMs ?? DEFAULT_IDLE_MS);
+		}, idleMs);
 		idle.unref();
 		this.#idleTimers.set(worker.threadId, idle);
 	}
@@ -566,6 +570,16 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
 	if (!processPool) {
 		const pool = new SubagentWorkerPool({
 			maxWorkers: () => (processPoolSettings ? cfgTaskWorkerThreads.get(processPoolSettings) : 0),
+			idleMs: () => {
+				const agentTtl = processPoolSettings
+					? Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(processPoolSettings)) || 0)
+					: 0;
+				// Scale worker idle shutdown with short agent idle TTLs so an idle
+				// ~150-300 MB worker does not outlive expired subagents for a full 60s.
+				return agentTtl > 0 && agentTtl < DEFAULT_IDLE_MS
+					? Math.max(10_000, Math.min(DEFAULT_IDLE_MS, agentTtl * 2))
+					: DEFAULT_IDLE_MS;
+			},
 			worker: {
 				warmUp: async worker => {
 					const registry = processPoolRegistry;

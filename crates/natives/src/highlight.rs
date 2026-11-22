@@ -13,8 +13,6 @@ use std::{
 
 use napi::{JsString, Result};
 use napi_derive::napi;
-use omp_shell::rayon_global_pool_available;
-use rayon::prelude::*;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
@@ -331,6 +329,9 @@ fn compute_scope_color(s: Scope) -> usize {
 	usize::MAX
 }
 
+/// Maximum entries retained per thread in [`SCOPE_COLOR_CACHE`].
+const MAX_SCOPE_COLOR_CACHE_ENTRIES: usize = 2048;
+
 /// Determine the semantic color category from a scope stack.
 /// Uses per-scope caching to avoid repeated prefix checks.
 #[inline]
@@ -340,7 +341,17 @@ fn scope_to_color_index(scope: &ScopeStack) -> usize {
 
 		// Walk from innermost to outermost scope
 		for s in scope.as_slice().iter().rev() {
-			let color_idx = *cache.entry(*s).or_insert_with(|| compute_scope_color(*s));
+			if let Some(&color_idx) = cache.get(s) {
+				if color_idx != usize::MAX {
+					return color_idx;
+				}
+				continue;
+			}
+			let color_idx = compute_scope_color(*s);
+			if cache.len() >= MAX_SCOPE_COLOR_CACHE_ENTRIES {
+				cache.clear();
+			}
+			cache.insert(*s, color_idx);
 			if color_idx != usize::MAX {
 				return color_idx;
 			}
@@ -624,11 +635,10 @@ pub fn warm_highlighter() -> task::Promise<()> {
 				}
 			}
 		};
-		if rayon_global_pool_available() {
-			WARM_SNIPPETS.par_iter().for_each(warm);
-		} else {
-			WARM_SNIPPETS.iter().for_each(warm);
-		}
+		// Already running off the JS thread on libuv; warming the 7 small
+		// snippets sequentially avoids spawning the global Rayon pool at TUI
+		// startup.
+		WARM_SNIPPETS.iter().for_each(warm);
 		Ok(())
 	})
 }

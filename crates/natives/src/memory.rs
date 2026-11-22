@@ -209,9 +209,11 @@ mod allocator {
 		STARTED.call_once(|| {
 			// Without the thread nothing is trimmed; the work itself is
 			// unaffected.
+			// Size the trimmer stack generously enough to drop wasmtime stores,
+			// AST trees, and walk-cache ignore matchers even in debug builds.
 			let _ = std::thread::Builder::new()
 				.name("pi-heap-trim".into())
-				.stack_size(64 * 1024)
+				.stack_size(512 * 1024)
 				.spawn(|| TRIMMER.run(QUIET_PERIOD, release_unused_pages));
 			napi::bindgen_prelude::set_external_release_hook(super::released);
 		});
@@ -228,8 +230,28 @@ mod allocator {
 		TRIMMER.settled();
 	}
 
+	/// Idle ceiling retained in the AST parse cache after native work goes
+	/// quiet.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const IDLE_PARSE_CACHE_MAX_ENTRIES: usize = 4;
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const IDLE_PARSE_CACHE_MAX_BYTES: usize = 4 << 20;
+	/// Idle ceiling retained in the directory-walk cache after native work goes
+	/// quiet.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const IDLE_WALK_CACHE_MAX_BYTES: usize = 4 << 20;
+
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	fn release_unused_pages() {
+		// Evict cold native caches before trimming so glibc actually sees freed
+		// top-of-arena pages (especially wasmtime tables from wasm grammars like
+		// PHP).
+		omp_ast::language::grammar::release_idle_wasm_parsers();
+		omp_ast::parse_cache::trim_parse_cache_idle(
+			IDLE_PARSE_CACHE_MAX_ENTRIES,
+			IDLE_PARSE_CACHE_MAX_BYTES,
+		);
+		omp_xfs::walk::trim_idle_walk_cache(IDLE_WALK_CACHE_MAX_BYTES);
 		// SAFETY: malloc_trim is thread-safe, accepts any padding size, and only
 		// releases free allocator pages; live allocations remain valid.
 		unsafe {

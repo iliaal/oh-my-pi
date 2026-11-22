@@ -2,7 +2,7 @@
 // absent on cross-compiling release runners.
 import { USER_AGENT } from "@oh-my-pi/pi-utils/dirs";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
-import { buildDocsIndexPayload } from "./generate-docs-index";
+import { embeddedDocsIndexFiles } from "./generate-docs-index";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
@@ -37,6 +37,11 @@ export interface CodingAgentCompileOptions {
 	readonly skipBuiltinCodesign?: boolean;
 }
 
+interface CodingAgentCompileBuildOptions extends Bun.CompileBuildOptions {
+	/** Bun 1.4.5+ JIT tier-up threshold multiplier (`--compile-jit-policy`). */
+	jitPolicy?: number;
+}
+
 /**
  * Compile the coding-agent executable with its legacy Pi compatibility module
  * graph supplied by an in-memory build plugin rather than generated files.
@@ -47,6 +52,27 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY = "1";
 	}
 	try {
+		const compileOptions: CodingAgentCompileBuildOptions = {
+			// Standalone binaries ignore `BUN_OPTIONS=--smol`; embed `--smol` so JSC
+			// keeps compact heap headroom across the main thread and subagent workers.
+			// Bun's process-wide fetch User-Agent default still applies, and explicit
+			// provider fingerprints (Anthropic/Codex OAuth) still win.
+			execArgv: ["--smol", `--user-agent=${USER_AGENT}`],
+			// Raise JIT tier-up thresholds 4x on Bun 1.4.5+ so one-shot startup/config
+			// code stays in LLInt/Baseline instead of allocating JIT pages and DFG/FTL
+			// metadata on cold paths while genuinely hot loops still tier up normally.
+			...(Bun.semver.satisfies(Bun.version, ">=1.4.5") ? { jitPolicy: 4 } : {}),
+			...(options.executablePath
+				? { executablePath: options.executablePath }
+				: options.target
+					? { target: options.target }
+					: {}),
+			outfile: options.outfile,
+			autoloadBunfig: false,
+			autoloadDotenv: false,
+			autoloadTsconfig: false,
+			autoloadPackageJson: false,
+		};
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
@@ -54,10 +80,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedDocsIndexFiles()),
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
-				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
 			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).
@@ -72,21 +98,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				keepNames: true,
 			},
 			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin()],
-			compile: {
-				// Bun's process-wide fetch User-Agent default. Any explicit
-				// provider fingerprint (Anthropic/Codex OAuth) still wins.
-				execArgv: [`--user-agent=${USER_AGENT}`],
-				...(options.executablePath
-					? { executablePath: options.executablePath }
-					: options.target
-						? { target: options.target }
-						: {}),
-				outfile: options.outfile,
-				autoloadBunfig: false,
-				autoloadDotenv: false,
-				autoloadTsconfig: false,
-				autoloadPackageJson: false,
-			},
+			compile: compileOptions,
 			throw: false,
 		});
 		if (!output.success) {

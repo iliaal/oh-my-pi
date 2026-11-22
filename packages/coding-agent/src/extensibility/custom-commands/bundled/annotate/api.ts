@@ -10,11 +10,11 @@ import type {
 	ExtensionContext,
 } from "../../../../extensibility/extensions/types";
 import type { SendUserMessageOptions } from "../../../../session/agent-session";
-import { splitTextLines } from "@oh-my-pi/pi-tui/overlays/annotation-overlay";
-import type {
-	CodeReviewAnnotation,
-	TextReviewAnnotation,
-	TextReviewSource,
+import {
+	type CodeReviewAnnotation,
+	splitTextLines,
+	type TextReviewAnnotation,
+	type TextReviewSource,
 } from "@oh-my-pi/pi-tui/overlays/annotation-types";
 import { fetchPrReviewTarget, parseReviewPrRef } from "../review";
 import { assertReviewablePatchSize, buildCodeReviewFeedback } from "../review/prompt";
@@ -25,9 +25,10 @@ import {
 	readUncommittedReviewTarget,
 } from "../review/target";
 import { promptTextReviewSource, readFileTextReviewSource } from "./direct-source";
-import { showCodeReviewOverlay, showTextReviewOverlay } from "./fullscreen";
 import { buildTextReviewPrompt } from "./text-review";
 import { latestAssistantTextReviewSource } from "./text-source";
+
+const loadAnnotateFullscreen = () => import("./fullscreen");
 
 /** The slice of an extension context the annotation API reads. */
 export type AnnotationContext = Pick<ExtensionContext, "ui" | "mode" | "hasUI" | "cwd" | "sessionManager" | "isIdle">;
@@ -221,6 +222,7 @@ export function createAnnotationsAPI(
 			}
 			if (isTextRequest(request)) {
 				let source = await resolveTextSource(ctx, request.source);
+				const { showTextReviewOverlay } = await loadAnnotateFullscreen();
 				const result = await showTextReviewOverlay(ctx, source);
 				if (!result) return undefined;
 				if (result.editedText !== undefined) source = { ...source, text: result.editedText };
@@ -237,6 +239,7 @@ export function createAnnotationsAPI(
 			const target = await resolveDiffTarget(ctx, request.source);
 			// The overlay defaults to a review request; reject before the operator writes notes it would drop.
 			assertReviewablePatchSize(target);
+			const { showCodeReviewOverlay } = await loadAnnotateFullscreen();
 			const result = await showCodeReviewOverlay(ctx, target);
 			if (!result) return undefined;
 			const review = result.action === "review";

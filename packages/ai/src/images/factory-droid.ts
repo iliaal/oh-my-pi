@@ -3,7 +3,6 @@ import { prompt, readSseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, isApiKeyResolver, resolvedApiKeyBearer, withAuth } from "../auth-retry";
 import type { OAuthRequestIdentity } from "../auth/types";
 import * as AIError from "../error";
-import { factoryDroidImageRoute } from "../providers/factory-droid";
 import { googleStreamChunkError } from "../providers/google-shared";
 import type { GenerateContentResponse } from "../providers/google-types";
 import geminiSystemTemplate from "./factory-droid-gemini-system.md" with { type: "text" };
@@ -23,6 +22,8 @@ export const FACTORY_DROID_MAX_EDIT_IMAGES = 16;
 /** Decoded bytes the CLI accepts per reference image. */
 export const FACTORY_DROID_MAX_REFERENCE_BYTES = 5 * 1024 * 1024;
 const FACTORY_DROID_EDIT_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp"];
+
+const loadFactoryDroidProvider = () => import("../providers/factory-droid");
 
 type GeminiImageChunk = GeminiImageResponse &
 	Pick<GenerateContentResponse, "error"> & { promptFeedback?: { blockReason?: string } };
@@ -97,6 +98,7 @@ export async function generateFactoryDroidImage(
 	const fetchImpl = options.fetch ?? fetch;
 	const inputImages = request.inputImages ?? [];
 	const auth = trackIdentities(options.apiKey);
+	const { factoryDroidImageRoute } = await loadFactoryDroidProvider();
 	const result = await withAuth(
 		auth.apiKey,
 		async (token): Promise<ImageGenerationResult & { blockReason?: string }> => {

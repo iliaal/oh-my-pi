@@ -1,6 +1,8 @@
-import * as stats from "@oh-my-pi/omp-stats";
-import { openTernPage } from "../../tools/browser/tern/user-page";
+import type * as StatsModule from "@oh-my-pi/omp-stats";
 import * as openUtils from "../../utils/open";
+
+const loadStatsModule = () => import("@oh-my-pi/omp-stats");
+const loadTernUserPage = () => import("../../tools/browser/tern/user-page");
 
 export const DEFAULT_STATS_DASHBOARD_PORT = 3847;
 
@@ -21,6 +23,9 @@ export interface StatsDashboardLaunchResult {
 }
 
 let activeStatsServer: StatsDashboardServer | undefined;
+let loadedStatsModule: typeof StatsModule | undefined;
+let activeLaunchPromise: Promise<StatsDashboardServer> | undefined;
+let stopGeneration = 0;
 
 const STATS_DASHBOARD_USAGE = "Usage: /stats [--port <port>] [--host <host>]";
 
@@ -77,21 +82,58 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
  * the registered one, so the dashboard always judges through the most recent
  * session.
  */
+function currentActiveStatsServer(): StatsDashboardServer | undefined {
+	return activeStatsServer;
+}
+
 export async function launchStatsDashboard(
 	args: StatsDashboardArgs,
-	judge?: stats.StatsJudgeProvider,
+	judge?: StatsModule.StatsJudgeProvider,
 ): Promise<StatsDashboardLaunchResult> {
+	const stats = (loadedStatsModule ??= await loadStatsModule());
 	let requestedAddressIgnored = false;
+	let server: StatsDashboardServer;
 
-	if (!activeStatsServer) {
-		activeStatsServer = await stats.startServer(args.port, args.host, { judge });
-	} else {
-		requestedAddressIgnored = args.port !== activeStatsServer.port || args.host !== activeStatsServer.hostname;
-		// Resolves to the live in-process server; only re-registers the judge.
-		if (judge) await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge });
+	for (;;) {
+		if (activeStatsServer) {
+			server = activeStatsServer;
+			requestedAddressIgnored = args.port !== server.port || args.host !== server.hostname;
+			// Resolves to the live in-process server; only re-registers the judge.
+			if (judge) await stats.startServer(server.port, server.hostname, { judge });
+			break;
+		}
+		if (activeLaunchPromise) {
+			const generationBeforeWait = stopGeneration;
+			server = await activeLaunchPromise;
+			if (generationBeforeWait !== stopGeneration || currentActiveStatsServer() !== server) {
+				throw new Error("Stats dashboard stopped during startup");
+			}
+			requestedAddressIgnored = args.port !== server.port || args.host !== server.hostname;
+			if (judge) await stats.startServer(server.port, server.hostname, { judge });
+			break;
+		}
+		const generation = stopGeneration;
+		const launch = (async () => {
+			const started = await stats.startServer(args.port, args.host, { judge });
+			if (generation !== stopGeneration) {
+				started.stop();
+				stats.closeDb();
+				throw new Error("Stats dashboard stopped during startup");
+			}
+			activeStatsServer = started;
+			return started;
+		})();
+		activeLaunchPromise = launch;
+		try {
+			server = await launch;
+			break;
+		} finally {
+			if (activeLaunchPromise === launch) activeLaunchPromise = undefined;
+		}
 	}
 
-	const url = stats.formatStatsDashboardUrl(activeStatsServer.hostname, activeStatsServer.port);
+	const url = stats.formatStatsDashboardUrl(server.hostname, server.port);
+	const { openTernPage } = await loadTernUserPage();
 	const page = await openTernPage(url, "beside");
 	if (page) page.disconnect();
 	else openUtils.openPath(url);
@@ -104,8 +146,9 @@ export async function launchStatsDashboard(
 }
 
 export function stopStatsDashboard(): void {
+	stopGeneration++;
 	if (!activeStatsServer) return;
 	activeStatsServer.stop();
 	activeStatsServer = undefined;
-	stats.closeDb();
+	loadedStatsModule?.closeDb();
 }

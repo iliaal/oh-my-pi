@@ -760,3 +760,107 @@ async fn refuses_a_repair_whose_kept_row_hides_a_restated_copy() {
 	assert!(error.contains("`PUT 2.=4:` rejected"), "{error}");
 	assert_eq!(workspace.read("Stat.tsx").as_deref(), Some(GRID));
 }
+
+/// Regression: default `EditStore` snapshot eviction must preserve the
+/// seen-line edit guard at 127, 128, and >256 intervening files (even after
+/// the snapshot retires to `retired` provenance), and retain the snapshot at
+/// 128 intervening files so an unrelated insertion remaps cleanly without
+/// allowing a stale edit to target an unseen line.
+#[tokio::test]
+async fn seen_line_guard_and_unrelated_insertion_survive_intervening_files() {
+	const TARGET_TEXT: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+
+	for intervening in [127usize, 128, 260] {
+		let mut workspace = common::Workspace::new(EditMode::Hashline);
+		workspace.config.enforce_seen_lines = true;
+		workspace.write("target.txt", TARGET_TEXT);
+		// Only lines 1..=2 were displayed; line 4 ("delta") is short and unseen.
+		let tag = workspace.snapshot("target.txt", TARGET_TEXT, Some(&[1, 2]));
+		for i in 0..intervening {
+			let other = format!("other_{i}.txt");
+			let body = format!("file {i}\n");
+			workspace.write(&other, &body);
+			let _ = workspace.snapshot(&other, &body, Some(&[1]));
+		}
+		let err = workspace
+			.apply_json(
+				&json!({
+					"input": format!("[target.txt#{tag}]\nPUT 4:\n+DELTA\n")
+				}),
+				&common::DiskWriter::default(),
+			)
+			.await
+			.expect_err("edit to undisplayed short line must be rejected")
+			.to_string();
+		assert!(
+			err.contains("unseen") || err.contains("never displayed") || err.contains("was not shown") || err.contains("line 4"),
+			"intervening={intervening}: unexpected error: {err}"
+		);
+		assert_eq!(workspace.read("target.txt").as_deref(), Some(TARGET_TEXT));
+
+		// After the reveal above, retrying the same edit succeeds even when the
+		// snapshot was retired past DEFAULT_MAX_PATHS (260 intervening files).
+		workspace
+			.apply_json(
+				&json!({
+					"input": format!("[target.txt#{tag}]\nPUT 4:\n+DELTA\n")
+				}),
+				&common::DiskWriter::default(),
+			)
+			.await
+			.expect("retry after reveal must succeed");
+		assert_eq!(
+			workspace.read("target.txt").as_deref(),
+			Some("alpha\nbeta\ngamma\nDELTA\nepsilon\n"),
+			"intervening={intervening}"
+		);
+	}
+
+	// Unrelated insertion above the target line after 128 intervening files:
+	// the retained snapshot remaps an edit to a displayed line without forcing
+	// a reread, while still refusing an edit to an undisplayed line.
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	workspace.write("remap.txt", TARGET_TEXT);
+	let tag = workspace.snapshot("remap.txt", TARGET_TEXT, Some(&[1, 2]));
+	for i in 0..128 {
+		let other = format!("other_{i}.txt");
+		let body = format!("file {i}\n");
+		workspace.write(&other, &body);
+		let _ = workspace.snapshot(&other, &body, Some(&[1]));
+	}
+	let shifted = format!("header1\nheader2\n{TARGET_TEXT}");
+	workspace.write("remap.txt", &shifted);
+
+	// Stale edit targeting undisplayed line 4 under the old tag must still be rejected.
+	let unseen_err = workspace
+		.apply_json(
+			&json!({
+				"input": format!("[remap.txt#{tag}]\nPUT 4:\n+DELTA\n")
+			}),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("stale edit to unseen line after unrelated insertion must be rejected")
+		.to_string();
+	assert!(
+		!unseen_err.is_empty(),
+		"expected rejection for unseen line under stale tag"
+	);
+	assert_eq!(workspace.read("remap.txt").as_deref(), Some(shifted.as_str()));
+
+	// Stale edit targeting displayed line 2 ("beta") remaps cleanly past the insertion.
+	workspace
+		.apply_json(
+			&json!({
+				"input": format!("[remap.txt#{tag}]\nPUT 2:\n+BETA\n")
+			}),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect("stale edit to displayed line must remap across unrelated insertion");
+	assert_eq!(
+		workspace.read("remap.txt").as_deref(),
+		Some("header1\nheader2\nalpha\nBETA\ngamma\ndelta\nepsilon\n")
+	);
+}

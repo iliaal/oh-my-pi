@@ -55,12 +55,9 @@ const COST_PER_MARKDOWN_NODE: usize = 256;
 
 /// Budget for all retained slots, in [`tree_cost`] bytes.
 ///
-/// The smallest budget under which re-reading a working set of large
-/// (150-350 KB) files caches as well as the old source-length bound did;
-/// typical sessions stay at a fraction of it. One hot ~2 MB file can still be
-/// cached (it evicts everything else, which is what LRU should do when that
-/// file *is* the working set).
-pub const MAX_RETAINED_BYTES: usize = 64 << 20;
+/// Covers a working set of hot files while keeping tree-sitter's actual C heap
+/// (which can run up to ~2x the linear [`tree_cost`] estimate) bounded.
+pub const MAX_RETAINED_BYTES: usize = 16 << 20;
 
 /// Largest source worth parsing for retention.
 ///
@@ -430,6 +427,19 @@ impl Cache {
 		self.path_tickets.clear();
 		self.forgotten_ticket_floor = 0;
 	}
+
+	/// Evict oldest entries until occupancy fits within `max_entries` and
+	/// `max_bytes`, keeping path lookup tickets intact. Returns `true` if any
+	/// entry was evicted.
+	fn trim_to(&mut self, max_entries: usize, max_bytes: usize) -> bool {
+		let mut evicted = false;
+		while (self.entries.len() > max_entries || self.retained_bytes > max_bytes)
+			&& self.evict_oldest()
+		{
+			evicted = true;
+		}
+		evicted
+	}
 }
 
 static CACHE: LazyLock<Mutex<Cache>> =
@@ -585,6 +595,12 @@ pub fn parse_cache_stats() -> ParseCacheStats {
 /// Drop every cached tree and zero the counters.
 pub fn clear_parse_cache() {
 	lock().clear();
+}
+
+/// Trim cold entries from the process-wide parse cache down to `max_entries`
+/// and `max_bytes` so idle tree-sitter allocations can be returned to the OS.
+pub fn trim_parse_cache_idle(max_entries: usize, max_bytes: usize) -> bool {
+	lock().trim_to(max_entries, max_bytes)
 }
 
 #[cfg(test)]
@@ -1190,5 +1206,34 @@ mod tests {
 			(0, 0, 0, 0, 0)
 		);
 		assert_eq!((cache.max_entries, cache.max_retained_bytes), (3, 1 << 20));
+	}
+
+	#[test]
+	fn trim_to_evicts_oldest_entries_while_keeping_hot_slots_and_tickets() {
+		let mut cache = cache(MAX_ENTRIES, MAX_RETAINED_BYTES);
+		let a = "const a = 1;\n";
+		let b = "const b = 2;\n";
+		let c = "const c = 3;\n";
+		put(&mut cache, a, Some("a.ts"));
+		put(&mut cache, b, Some("b.ts"));
+		put(&mut cache, c, Some("c.ts"));
+		let ticket_a = cache.path_tickets.get("a.ts").cloned();
+		assert!(ticket_a.is_some());
+		assert_eq!(cache.entries.len(), 3);
+
+		assert!(cache.trim_to(2, MAX_RETAINED_BYTES));
+		assert_eq!(cache.entries.len(), 2);
+		assert!(hit(&mut cache, c).is_some(), "newest entry survives idle trim");
+		assert!(hit(&mut cache, a).is_none(), "oldest entry was evicted");
+		assert_eq!(
+			cache.path_tickets.get("a.ts").cloned(),
+			ticket_a,
+			"eviction preserves path tickets for stale-parse fencing"
+		);
+		assert!(!cache.trim_to(2, MAX_RETAINED_BYTES), "second trim at target is a no-op");
+
+		assert!(cache.trim_to(2, 0), "byte ceiling evicts remaining entries");
+		assert_eq!(cache.entries.len(), 0);
+		assert_eq!(cache.retained_bytes, 0);
 	}
 }

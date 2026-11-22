@@ -28,20 +28,10 @@ import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { classifyTerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
-import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
+import type { LoadedCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
-import { shareSession } from "../../export/share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
-import {
-	diffMentalModelContent,
-	type HindsightClientApi,
-	type HindsightSessionState,
-	loadHindsightConfig,
-	reloadMentalModelsForSession,
-	resolveSeedsForScope,
-	seedAlreadyExists,
-	summarizeMentalModel,
-} from "../../hindsight";
+import type { HindsightClientApi, HindsightSessionState } from "../../hindsight";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
 import { BashExecutionComponent, bashPtyViewport } from "@oh-my-pi/pi-tui/chat/bash-execution";
 import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
@@ -50,8 +40,7 @@ import { BorderedLoader } from "@oh-my-pi/pi-tui/overlays/bordered-loader";
 import { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
 import { promptCacheDetails } from "@oh-my-pi/pi-tui/status-line/prompt-cache";
 import { messageBlock, PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
-import { MoveOverlay, type MoveOverlayResult } from "@oh-my-pi/pi-tui/overlays/move-overlay";
-import { moveDirectorySource } from "../move-directory-source";
+import type { MoveOverlayResult } from "@oh-my-pi/pi-tui/overlays/move-overlay";
 import { getMarkdownTheme, getSymbolTheme, theme, type Theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
@@ -90,7 +79,7 @@ import {
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
 import { formatProviderName } from "@oh-my-pi/pi-tui/chrome/format";
-import { formatCompactQuota } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { formatCompactQuota } from "@oh-my-pi/pi-tui/overlays/advisor-config-types";
 import { resolveTernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, TernSocketClient } from "../../tools/browser/tern/wire";
 import { outputMeta } from "../../tools/output-meta";
@@ -129,6 +118,12 @@ import {
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
+
+const loadCustomShareModule = () => import("../../export/custom-share");
+const loadExportShare = () => import("../../export/share");
+const loadHindsight = () => import("../../hindsight");
+const loadMoveOverlayUi = () =>
+	Promise.all([import("@oh-my-pi/pi-tui/overlays/move-overlay"), import("../move-directory-source")]);
 
 /** How long `/fork` waits for Tern to open the fork's pane. */
 const TERN_FORK_TIMEOUT_MS = 10_000;
@@ -493,6 +488,7 @@ export class CommandController {
 	async handleShareCommand(): Promise<void> {
 		let customShare: LoadedCustomShare | null;
 		try {
+			const { loadCustomShare } = await loadCustomShareModule();
 			customShare = await loadCustomShare();
 		} catch (err) {
 			this.ctx.showError(err instanceof Error ? err.message : String(err));
@@ -552,6 +548,7 @@ export class CommandController {
 		// Default: encrypted snapshot to a secret gist (preferred) or the share
 		// server; the key rides in the link fragment and never leaves the client.
 		try {
+			const { shareSession } = await loadExportShare();
 			const result = await shareSession(this.ctx.session.sessionManager, {
 				serverUrl: cfgShareServerUrl.get(this.ctx.settings),
 				store: cfgShareStore.get(this.ctx.settings),
@@ -1169,6 +1166,7 @@ export class CommandController {
 				this.ctx.showStatus(`No mental models on bank ${state.bankId}.`);
 				return;
 			}
+			const { summarizeMentalModel } = await loadHindsight();
 			const lines = items
 				.slice()
 				.sort((a, b) => a.id.localeCompare(b.id))
@@ -1244,6 +1242,7 @@ export class CommandController {
 			// Reload the cache after a brief grace so the new content (if the refresh
 			// completes synchronously on the server) flows into the system prompt.
 			await Bun.sleep(500);
+			const { reloadMentalModelsForSession } = await loadHindsight();
 			await reloadMentalModelsForSession(state.session);
 		} catch (error) {
 			this.ctx.showError(`mm refresh failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1270,6 +1269,7 @@ export class CommandController {
 			// previous_content (= state after that change, which was state before
 			// the next change). For the most recent change, compare against the
 			// model's CURRENT content.
+			const { diffMentalModelContent } = await loadHindsight();
 			const sections: string[] = [];
 			for (let i = 0; i < history.length; i++) {
 				const before = history[i].previous_content ?? "";
@@ -1285,6 +1285,7 @@ export class CommandController {
 
 	async #mmSeed(state: HindsightSessionState): Promise<void> {
 		try {
+			const { loadHindsightConfig, resolveSeedsForScope, seedAlreadyExists } = await loadHindsight();
 			const config = loadHindsightConfig(this.ctx.settings);
 			const seeds = resolveSeedsForScope(
 				{
@@ -1329,6 +1330,7 @@ export class CommandController {
 	}
 
 	async #mmReload(state: HindsightSessionState): Promise<void> {
+		const { reloadMentalModelsForSession } = await loadHindsight();
 		const ok = await reloadMentalModelsForSession(state.session);
 		if (ok) {
 			this.ctx.showStatus("Mental-model cache reloaded.");
@@ -1346,6 +1348,7 @@ export class CommandController {
 			}
 			// Drop the cached snippet so the closing tag does not silently keep
 			// stale content in the system prompt until the next agent_end TTL.
+			const { reloadMentalModelsForSession } = await loadHindsight();
 			await reloadMentalModelsForSession(state.session);
 			this.ctx.showStatus(`Deleted mental model ${id} from bank ${state.bankId}.`);
 		} catch (error) {
@@ -1681,6 +1684,7 @@ export class CommandController {
 
 		// No argument in TUI mode: open the path autocomplete overlay.
 		if (!input) {
+			const [{ MoveOverlay }, { moveDirectorySource }] = await loadMoveOverlayUi();
 			const result = await this.ctx.showHookCustom<MoveOverlayResult | undefined>(
 				(_tui, _theme, _keybindings, done) =>
 					new MoveOverlay(this.ctx.sessionManager.getCwd(), done, moveDirectorySource),

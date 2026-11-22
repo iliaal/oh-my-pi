@@ -34,6 +34,8 @@ pub mod clipboard;
 pub mod console_input;
 pub mod console_threads;
 pub mod crash_handler;
+#[cfg(target_os = "linux")]
+pub(crate) mod dbus_rt;
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;
@@ -91,27 +93,28 @@ pub mod vectors;
 pub mod workspace;
 
 #[cfg(target_os = "windows")]
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(target_os = "windows")]
 use napi::bindgen_prelude::create_custom_tokio_runtime;
 use napi_derive::{module_init, napi};
 
-/// Upper bound on Windows Tokio *scheduler* workers. These only drive async I/O
+/// Upper bound on Tokio *scheduler* workers. These only drive async I/O
 /// futures (shell/process/PTY/ISO) and light glue tasks; all CPU-heavy and
 /// blocking native work runs elsewhere — libuv tasks (`task::blocking`), Rayon,
-/// or Tokio's separate blocking pool via `spawn_blocking` — so a handful of
-/// async workers is plenty regardless of core count.
-#[cfg(target_os = "windows")]
+/// `FS_RUNTIME`, or Tokio's separate blocking pool via `spawn_blocking` — so a
+/// handful of async workers is plenty regardless of core count.
 const NAPI_TOKIO_MAX_WORKER_THREADS: usize = 4;
-/// Cap on Tokio's lazily-grown blocking pool (used by `spawn_blocking` offloads
-/// such as `iso_start`/`iso_stop`/`pty.start`/`walk_diff`). Threads here are
-/// created on demand, not at load, so this only bounds peak fan-out.
+/// Cap on Tokio's lazily-grown blocking pool (used by short `spawn_blocking`
+/// offloads such as `iso_start`/`iso_stop`/`walk_diff`). Threads exit after
+/// [`NAPI_TOKIO_BLOCKING_KEEP_ALIVE`] of idleness, so the cap only bounds peak
+/// fan-out without holding idle RSS.
 #[cfg(target_os = "windows")]
-const NAPI_TOKIO_MAX_BLOCKING_THREADS: usize = 8;
+const NAPI_TOKIO_MAX_BLOCKING_THREADS: usize = 16;
+#[cfg(not(target_os = "windows"))]
+const NAPI_TOKIO_MAX_BLOCKING_THREADS: usize = 64;
+#[cfg(not(target_os = "windows"))]
+const NAPI_TOKIO_BLOCKING_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Upper bound on Rayon's global pool on Windows. Rayon is used for CPU-bound
 /// helpers (`count_tokens`, vendored `sort`), but the global pool cannot
@@ -122,11 +125,17 @@ const RAYON_MAX_THREADS: usize = 8;
 #[cfg(any(target_os = "windows", test))]
 const RAYON_RESERVED_NON_RAYON_THREADS: usize = 1;
 
-/// Windows worker count we'd *like*, before checking what the OS will actually
-/// grant: the Tokio default (one per core) clamped to
-/// [`NAPI_TOKIO_MAX_WORKER_THREADS`].
-#[cfg(target_os = "windows")]
+/// Worker count for the napi Tokio runtime: the Tokio default (one per core)
+/// clamped to [`NAPI_TOKIO_MAX_WORKER_THREADS`], with optional env override on
+/// non-Windows hosts (`PI_TOKIO_WORKER_THREADS`).
 fn desired_worker_threads() -> usize {
+	#[cfg(not(target_os = "windows"))]
+	if let Ok(raw) = std::env::var("PI_TOKIO_WORKER_THREADS")
+		&& let Ok(parsed) = raw.trim().parse::<usize>()
+		&& parsed > 0
+	{
+		return parsed;
+	}
 	std::thread::available_parallelism()
 		.map_or(1, |threads| threads.get())
 		.clamp(1, NAPI_TOKIO_MAX_WORKER_THREADS)
@@ -321,61 +330,78 @@ pub fn pi_natives_build_version() -> Option<String> {
 /// Native module entry point: install crash diagnostics before any tool can
 /// invoke a panicking or allocating native call. This runs during `.node`
 /// load, while the dynamic-loader lock is held, so it MUST NOT spawn threads —
-/// the Tokio runtime is installed afterwards on Windows by
-/// [`omp_install_tokio_runtime`], which the JS loader calls once `dlopen` has
-/// returned.
-///
-/// On Windows, the custom Tokio runtime is host-sized to prevent aborts under
-/// memory limits (see [`create_windows_napi_tokio_runtime`]). Non-Windows
-/// builds intentionally use napi-rs's default path. Linux source builds can
-/// deadlock if this module initializer or post-load setup performs its own
-/// thread probe, so we keep the probe and custom runtime Windows-only.
+/// the bounded Tokio runtime is installed afterwards in
+/// [`omp_init_module_exports`] (`#[napi(module_exports)]`), which runs once
+/// `dlopen`/`LoadLibrary` has returned and right before napi-rs calls
+/// `start_async_runtime()`.
 #[module_init]
 fn install_native_crash_handler() {
 	crash_handler::install();
 }
 
+/// Build the bounded Tokio runtime napi-rs uses on non-Windows hosts without
+/// spawning loader-time probe threads. Runs post-`dlopen` from
+/// [`omp_init_module_exports`] so the dynamic-loader lock is already free.
+#[cfg(not(target_os = "windows"))]
+fn create_unix_napi_tokio_runtime() -> Option<tokio::runtime::Runtime> {
+	tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(desired_worker_threads())
+		.max_blocking_threads(NAPI_TOKIO_MAX_BLOCKING_THREADS)
+		.thread_keep_alive(NAPI_TOKIO_BLOCKING_KEEP_ALIVE)
+		.enable_all()
+		.build()
+		.ok()
+}
+
 /// Guards [`omp_install_tokio_runtime`] so the runtime is built at most once
-/// per process even if the loader invokes it more than once.
-#[cfg(target_os = "windows")]
+/// per process even if multiple worker environments load the addon.
 static TOKIO_RUNTIME_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Module-exports hook invoked by `napi_register_module_v1` after the OS loader
+/// returns and immediately before napi-rs calls `start_async_runtime()`.
+/// Installing the custom Tokio runtime here ensures napi-rs adopts our bounded
+/// runtime instead of materializing its unbounded 1-worker-per-CPU default.
+#[cfg(not(test))]
+#[napi(module_exports)]
+#[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
+fn omp_init_module_exports(_exports: napi::bindgen_prelude::Object) {
+	omp_install_tokio_runtime();
+}
 
 /// Install the bounded Tokio runtime napi-rs adopts for async exports and the
 /// bounded Rayon global pool used by native parallel iterators.
 ///
-/// The JS loader calls this exactly once, synchronously, right *after* `dlopen`
-/// returns and *before* any async native or parallel iterator runs — never from
-/// `#[module_init]`. Building a multi-thread runtime eagerly spawns worker
-/// threads, and doing that during module init (while the dynamic-loader lock is
-/// held) deadlocks on some hosts: a fresh worker blocks acquiring the loader
-/// lock that the init thread still owns. napi-rs only materializes its runtime
-/// on the first async call (`RT` is a `LazyLock`) and
-/// `create_custom_tokio_runtime` merely records the runtime in a `OnceLock`, so
-/// installing it post-load is still honored.
+/// Called automatically from [`omp_init_module_exports`] before napi-rs starts
+/// its async runtime, and also kept as an idempotent JS export for loader
+/// compatibility. Never called from `#[module_init]`, because spawning worker
+/// threads while the OS dynamic-loader lock is held deadlocks on some hosts.
 ///
 /// Without the Tokio override napi builds its own default (one worker per CPU,
 /// spawned eagerly), which aborts the process (`os error 1455`) on a
-/// memory-constrained Windows host before any JS error can surface;
-/// [`create_windows_napi_tokio_runtime`] pre-flights the spawn instead. Rayon
-/// has the same one-thread-per-core lazy default, so [`configure_rayon_pool`]
-/// installs a probed global pool before `count_tokens` or vendored `sort` can
-/// trigger it across a N-API nounwind boundary. If no worker thread is
-/// spawnable, patched Rayon callsites stay sequential rather than registering a
-/// current-thread-only global pool that cannot steal work from later native
-/// calls. Idempotent.
+/// memory-constrained Windows host and fans out dozens of idle Tokio workers
+/// and glibc arenas on high-core Linux hosts. On Windows,
+/// [`create_windows_napi_tokio_runtime`] pre-flights the spawn and
+/// [`configure_rayon_pool`] installs a probed global pool; on non-Windows hosts
+/// no probe threads are spawned and Rayon's pool is lazily capped on first
+/// parallel use in `omp_builtins::host::rayon_global_pool_available`.
+/// Idempotent.
 #[napi(js_name = "__ompInstallTokioRuntime")]
 #[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
 pub fn omp_install_tokio_runtime() {
-	#[cfg(target_os = "windows")]
 	if TOKIO_RUNTIME_INSTALLED.swap(true, Ordering::SeqCst) {
 		return;
 	}
 	#[cfg(target_os = "windows")]
-	if let Some(runtime) = create_windows_napi_tokio_runtime() {
+	{
+		if let Some(runtime) = create_windows_napi_tokio_runtime() {
+			create_custom_tokio_runtime(runtime);
+		}
+		configure_rayon_pool();
+	}
+	#[cfg(not(target_os = "windows"))]
+	if let Some(runtime) = create_unix_napi_tokio_runtime() {
 		create_custom_tokio_runtime(runtime);
 	}
-	#[cfg(target_os = "windows")]
-	configure_rayon_pool();
 }
 
 #[cfg(test)]

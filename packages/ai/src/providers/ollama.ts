@@ -33,6 +33,7 @@ import {
 	StreamMarkupHealing,
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
+import { ollamaChatDropsOwnThinking } from "./thinking-replay-predicates";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
 
@@ -246,15 +247,7 @@ function convertMessage(
 }
 
 /** Whether Ollama chat removes assistant thinking from replayed history. */
-export function ollamaChatDropsOwnThinking(
-	model: { api?: string; compat?: Model["compat"] } | null | undefined,
-): boolean {
-	if (model?.api !== "ollama-chat") return false;
-	const compat = model.compat;
-	// Cached model rows without compat predate this guard; strip for safe replay.
-	if (!compat || !("stripThinkingHistory" in compat)) return true;
-	return compat.stripThinkingHistory ?? true;
-}
+export { ollamaChatDropsOwnThinking };
 
 function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaMessage[] {
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);

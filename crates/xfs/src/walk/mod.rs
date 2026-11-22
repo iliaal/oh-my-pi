@@ -625,7 +625,25 @@ pub(crate) fn join_child_into(fs: &Fs, root: &Path, dir: &[u8], name: &[u8], out
 static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
 
 /// Most pooled sessions kept.
-const MAX_POOLED_SESSIONS: usize = 32;
+const MAX_POOLED_SESSIONS: usize = 8;
+
+/// Trim idle directory-listing cache shards and pooled walk sessions so freed
+/// buffers can be returned to the OS.
+pub fn trim_idle_walk_cache(target_bytes: usize) -> bool {
+	let target = i64::try_from(target_bytes).unwrap_or(i64::MAX);
+	let trimmed_cache = cache::global().trim_to(target);
+	let drained_sessions = {
+		let mut pool = SESSIONS.lock();
+		if pool.len() > 2 {
+			pool.truncate(2);
+			pool.shrink_to_fit();
+			true
+		} else {
+			false
+		}
+	};
+	trimmed_cache || drained_sessions
+}
 
 /// A session for `fs`, reused from an earlier walk when possible.
 pub(crate) fn take_session(fs: &Fs) -> Session {

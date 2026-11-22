@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clearCache, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import { cacheStats, clearCache, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
 
 const isWindows = process.platform === "win32";
 
@@ -48,5 +48,27 @@ describe("capability/fs readFile on special files", () => {
 		await fs.promises.symlink(target, link);
 		clearCache();
 		expect(await readFile(link)).toBe("# context");
+	});
+
+	it("bounds contentCache size and skips caching oversized files", async () => {
+		clearCache();
+		const bigFile = path.join(dir, "huge-context.md");
+		const bigBody = "x".repeat(1024 * 1024 + 64);
+		await Bun.write(bigFile, bigBody);
+		expect(await readFile(bigFile)).toBe(bigBody);
+		expect(cacheStats().content).toBe(0);
+
+		const smallFiles: string[] = [];
+		for (let i = 0; i < 20; i++) {
+			const file = path.join(dir, `cap-${i}.md`);
+			await Bun.write(file, "a".repeat(600_000));
+			smallFiles.push(file);
+		}
+		for (const file of smallFiles) {
+			expect((await readFile(file))?.length).toBe(600_000);
+		}
+		// 8 MiB (8,388,608 chars) budget fits at most 13 * 600,000 = 7,800,000 chars.
+		expect(cacheStats().content).toBeLessThanOrEqual(13);
+		expect(cacheStats().content).toBeGreaterThan(0);
 	});
 });

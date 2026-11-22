@@ -269,6 +269,8 @@ export interface ToolExecutionOptions {
 	useBuiltInRenderer?: boolean;
 	/** Ask the extension transcript presenters; false for a replayed transcript (overlays). Default: true. */
 	transcriptPresenters?: boolean;
+	/** Initial tool-activity visibility (`!display.hideToolActivity`). Default: true. */
+	toolActivityVisible?: boolean;
 }
 
 /** A tool result or progress frame as a card shows it. */
@@ -467,6 +469,9 @@ export class ToolExecutionComponent extends Container {
 	#allocation = Number.POSITIVE_INFINITY;
 	#presentationFrame: AnimationFrame = { tick: 0, now: 0 };
 	#toolActivityVisible = true;
+	#resultSanitized = true;
+	#shellTracePending = false;
+	#spotlightPending = false;
 	#showImages: boolean;
 	#isPartial = true;
 	// A background task whose call already returned; later async job frames are
@@ -629,6 +634,8 @@ export class ToolExecutionComponent extends Container {
 		this.#renderer = options.useBuiltInRenderer === false ? undefined : toolRenderers[toolName];
 		this.#showImages = options.showImages ?? true;
 		this.#presented = options.transcriptPresenters ?? true;
+		this.#toolActivityVisible = options.toolActivityVisible ?? true;
+		if (!this.#toolActivityVisible) this.#spotlight.setHidden(true);
 		this.#tool = tool;
 		this.#ui = ui;
 		this.#args = args;
@@ -895,7 +902,7 @@ export class ToolExecutionComponent extends Container {
 		}));
 		this.#displayInputVersion++;
 		this.#updateDisplay();
-		this.#ui.requestRender();
+		if (this.#toolActivityVisible) this.#ui.requestRender();
 	}
 
 	/**
@@ -916,15 +923,23 @@ export class ToolExecutionComponent extends Container {
 		this.#firstResultViewportRepaintShapePainted = false;
 		this.#partialResultShapePainted = false;
 		this.#rawDetails = result.details;
-		this.#updateShellTrace(result.details);
-		if (this.#toolName === "bash") {
-			const output = resultText(result);
-			if (output !== this.#shellOutput?.text) this.#shellOutput = { text: output, at: Date.now() };
+		if (this.#toolActivityVisible) {
+			this.#shellTracePending = false;
+			this.#updateShellTrace(result.details);
+			if (this.#toolName === "bash") {
+				const output = resultText(result);
+				if (output !== this.#shellOutput?.text) this.#shellOutput = { text: output, at: Date.now() };
+			}
+			// Renderers receive sanitized details for display; raw paths are available
+			// separately for links and media through the built-in render context.
+			const details = sanitizeTextDeep(result.details);
+			this.#result = details === result.details ? result : { ...result, details };
+			this.#resultSanitized = true;
+		} else {
+			this.#result = result;
+			this.#resultSanitized = false;
+			this.#shellTracePending = true;
 		}
-		// Renderers receive sanitized details for display; raw paths are available
-		// separately for links and media through the built-in render context.
-		const details = sanitizeTextDeep(result.details);
-		this.#result = details === result.details ? result : { ...result, details };
 		this.#resultVersion++;
 		this.#blockVersion++;
 		this.#isPartial = isPartial;
@@ -933,7 +948,14 @@ export class ToolExecutionComponent extends Container {
 		if (!isPartial) this.#presentation.recheck();
 		this.#displaceableByToolName = displaceableToolName(this.#toolName, result, isPartial);
 		if (!isPartial && this.#toolCallId !== undefined) {
-			this.#spotlight.set(this.#toolCallId, result.details, resultText(result));
+			if (this.#toolActivityVisible) {
+				this.#spotlightPending = false;
+				this.#spotlight.set(this.#toolCallId, result.details, resultText(result));
+			} else {
+				this.#spotlightPending = true;
+			}
+		} else {
+			this.#spotlightPending = false;
 		}
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
@@ -970,6 +992,7 @@ export class ToolExecutionComponent extends Container {
 	 * Kitty requires PNG format (f=100), so JPEG/GIF/WebP won't display.
 	 */
 	#maybeConvertImagesForKitty(): void {
+		if (!this.#toolActivityVisible) return;
 		// Only needed for Kitty protocol
 		if (TERMINAL.imageProtocol !== ImageProtocol.Kitty) return;
 		if (!this.#result) return;
@@ -1043,7 +1066,9 @@ export class ToolExecutionComponent extends Container {
 			(pendingCallConsumesSpinner || partialResultConsumesSpinner);
 		// TSP terminals clock spinners themselves; the frame counter is ANSI-only.
 		const needsSpinner =
-			!isNativeRendering() && (isStreamingArgs || isLivePartialTool || this.#displaceableByToolName === "wait");
+			this.#toolActivityVisible &&
+			!isNativeRendering() &&
+			(isStreamingArgs || isLivePartialTool || this.#displaceableByToolName === "wait");
 		if (needsSpinner && !this.#spinnerActive) {
 			const frameCount = theme.spinnerFrames.length;
 			const frame = sharedSpinnerFrame(frameCount);
@@ -1071,6 +1096,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	#updateElapsedTicker(isBackgroundAsyncRunning: boolean): void {
 		const needsTicker =
+			this.#toolActivityVisible &&
 			this.#renderer?.tickElapsed === true &&
 			this.#executionStarted &&
 			this.#isPartial &&
@@ -1103,7 +1129,13 @@ export class ToolExecutionComponent extends Container {
 
 	#updateTodoStrikeAnimation(): void {
 		// TSP terminals draw the completion strike from the `del` token; no repaint ticks.
-		if (this.#toolName !== "todo" || this.#isPartial || this.#result?.isError || isNativeRendering()) {
+		if (
+			!this.#toolActivityVisible ||
+			this.#toolName !== "todo" ||
+			this.#isPartial ||
+			this.#result?.isError ||
+			isNativeRendering()
+		) {
 			this.#stopTodoStrikeAnimation();
 			return;
 		}
@@ -1153,9 +1185,10 @@ export class ToolExecutionComponent extends Container {
 	/**
 	 * Whether this block is ready to retire as immutable history. Partial
 	 * results, including detached background tasks, remain active and mutable
-	 * until they settle. Hidden blocks render no rows and cannot gate history.
+	 * until they settle.
 	 */
 	isTranscriptBlockFinalized(): boolean {
+		// Hidden blocks render no rows and cannot gate history.
 		if (!this.#toolActivityVisible) return true;
 		if (this.#sealed) return true;
 		if (this.#result === undefined) return false;
@@ -1195,7 +1228,7 @@ export class ToolExecutionComponent extends Container {
 		this.#executionEndedAtNow ??= performance.now();
 		this.stopAnimation();
 		this.#updateDisplay();
-		this.#ui.requestRender();
+		if (this.#toolActivityVisible) this.#ui.requestRender();
 	}
 
 	/**
@@ -1281,6 +1314,7 @@ export class ToolExecutionComponent extends Container {
 	 * they stay visible.
 	 */
 	nativeTrailers(): readonly Component[] {
+		if (this.#spotlightPending) this.#flushHiddenState();
 		const mode = this.#presentation.shown.mode;
 		const late = this.#lateDiagnostics;
 		// Drawn in full, the card shows its diagnostics itself: the notices' own (stable) list.
@@ -1368,6 +1402,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	override describe(cx?: DescribeContext): NativeNode {
 		if (this.#toolName === "wait" && this.#isBenignSkip()) return EMPTY_NODE;
+		this.#flushHiddenState();
 		const dataFirst = cx?.supports("tool") === true;
 		const host: NativeHostKinds = {
 			media: cx?.supports("media") === true,
@@ -1577,7 +1612,7 @@ export class ToolExecutionComponent extends Container {
 		const trace = this.#shellTrace;
 		const streams = (trace && shellTraceStreams(trace)) ?? [];
 		const settled = status !== "running" && status !== "pending";
-		this.#syncShellStreamTicker(!settled && streams.some(stream => stream.open));
+		this.#syncShellStreamTicker(this.#toolActivityVisible && !settled && streams.some(stream => stream.open));
 		return this.#shellSteps.show({
 			trace,
 			presentation,
@@ -1723,10 +1758,63 @@ export class ToolExecutionComponent extends Container {
 		this.#presentationFrame = frame;
 	}
 
+	#flushHiddenState(): void {
+		if (!this.#resultSanitized && this.#result) {
+			const details = sanitizeTextDeep(this.#result.details);
+			if (details !== this.#result.details) {
+				this.#result = { ...this.#result, details };
+			}
+			this.#resultSanitized = true;
+		}
+		if (this.#shellTracePending) {
+			this.#shellTracePending = false;
+			this.#updateShellTrace(this.#rawDetails);
+			if (this.#toolName === "bash" && this.#result) {
+				const output = resultText(this.#result);
+				if (output !== this.#shellOutput?.text) this.#shellOutput = { text: output, at: Date.now() };
+			}
+		}
+		if (this.#spotlightPending) {
+			this.#spotlightPending = false;
+			if (this.#result && !this.#isPartial && this.#toolCallId !== undefined) {
+				this.#spotlight.set(this.#toolCallId, this.#rawDetails, resultText(this.#result));
+			}
+		}
+	}
+
 	setToolActivityVisible(visible: boolean): void {
+		if (this.#toolActivityVisible === visible) return;
 		this.#toolActivityVisible = visible;
 		this.#spotlight.setHidden(!visible);
 		this.#lateDiagnosticsBlock?.block.setToolActivityVisible(visible);
+		if (visible) {
+			this.#flushHiddenState();
+			this.#updateSpinnerAnimation();
+			this.#updateTodoStrikeAnimation();
+			this.#updateDisplay();
+			this.#maybeConvertImagesForKitty();
+		} else {
+			this.#updateSpinnerAnimation();
+			this.#stopTodoStrikeAnimation();
+			this.#syncShellStreamTicker(false);
+			if (this.#displayBuilt) {
+				this.#contentBox.clear();
+				for (const box of this.#multiFileBoxes) this.removeChild(box);
+				this.#multiFileBoxes = [];
+				for (const img of this.#imageComponents) this.removeChild(img);
+				this.#imageComponents = [];
+				for (const spacer of this.#imageSpacers) this.removeChild(spacer);
+				this.#imageSpacers = [];
+				this.#renderedImageCount = 0;
+				if (this.#figure) {
+					this.removeChild(this.#figure);
+					this.#figure.dispose();
+					this.#figure = undefined;
+				}
+				this.releaseRenderCaches();
+				this.#displayBuilt = false;
+			}
+		}
 		super.invalidate();
 	}
 
@@ -1753,6 +1841,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#updateDisplay(): void {
+		if (!this.#toolActivityVisible) return;
 		// `TERMINAL.imageProtocol` is resolved by an async capability probe during
 		// TUI startup, so a result rendered before it lands must re-shape once it
 		// does (it gates Image children vs text fallback in #rebuildDisplay); keyed

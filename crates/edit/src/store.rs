@@ -406,6 +406,54 @@ impl EditStore {
 		}
 	}
 
+	/// Union displayed lines into the matching live snapshot or, if that version
+	/// was evicted to retired provenance, into its retired line ranges.
+	pub fn record_seen_lines_for_content(&self, path: &Path, hash: &str, text: &str, lines: &[u32]) {
+		let mut state = self.inner.lock();
+		touch(&mut state, path);
+		if let Some(version) = state
+			.histories
+			.get_mut(path)
+			.and_then(|h| h.versions.iter_mut().find(|v| v.snapshot.hash == hash))
+		{
+			let previous_bytes = version.retained_bytes();
+			merge_seen(version, Some(lines));
+			let current_bytes = version.retained_bytes();
+			state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
+			evict(&mut state);
+			return;
+		}
+		if lines.is_empty() {
+			return;
+		}
+		let text_hash = xxh64(text.as_bytes(), 0);
+		let Some(index) = state
+			.retired
+			.iter()
+			.position(|retired| retired.path == path && retired.text_hash == text_hash)
+		else {
+			return;
+		};
+		let mut merged = BTreeSet::new();
+		for &(start, end) in &state.retired[index].seen {
+			merged.extend(start..=end);
+		}
+		merged.extend(lines.iter().copied());
+		let ranges = compress_seen_ranges(&merged);
+		let old_len = state.retired[index].seen.len();
+		if ranges.len() > MAX_RETIRED_RANGES {
+			return;
+		}
+		state.retired[index].seen = ranges;
+		state.retired_ranges = state.retired_ranges - old_len + state.retired[index].seen.len();
+		while state.retired_ranges > MAX_RETIRED_RANGES {
+			let Some(oldest) = state.retired.pop_front() else {
+				break;
+			};
+			state.retired_ranges -= oldest.seen.len();
+		}
+	}
+
 	/// Return the current version and refresh path recency.
 	pub fn head(&self, path: &Path) -> Option<Snapshot> {
 		let mut state = self.inner.lock();
@@ -478,6 +526,37 @@ impl EditStore {
 			.iter()
 			.find(|v| &*v.snapshot.text == text)
 			.map(|v| v.snapshot.clone())
+	}
+
+	/// Return displayed-line provenance for `text` at `path`, consulting retired
+	/// provenance non-destructively when the full snapshot was evicted.
+	///
+	/// `None` means no live or retired read exists for `(path, text)`.
+	/// `Some(None)` means a live snapshot exists with no restricted seen-line set.
+	pub fn seen_lines_for_content(&self, path: &Path, text: &str) -> Option<Option<Arc<BTreeSet<u32>>>> {
+		let mut state = self.inner.lock();
+		touch(&mut state, path);
+		if let Some(version) = state
+			.histories
+			.get(path)
+			.and_then(|history| history.versions.iter().find(|v| &*v.snapshot.text == text))
+		{
+			return Some(version.snapshot.seen_lines.clone());
+		}
+		if !state.retired.iter().any(|retired| retired.path == path) {
+			return None;
+		}
+		let text_hash = xxh64(text.as_bytes(), 0);
+		let retired = state
+			.retired
+			.iter()
+			.find(|retired| retired.path == path && retired.text_hash == text_hash)?;
+		let seen: BTreeSet<u32> = retired
+			.seen
+			.iter()
+			.flat_map(|&(start, end)| start..=end)
+			.collect();
+		Some(Some(Arc::new(seen)))
 	}
 
 	/// Path of every retained version matching a tag (one entry per version).
@@ -698,6 +777,17 @@ fn evict(state: &mut StoreState) {
 	}
 }
 
+fn compress_seen_ranges(seen: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+	let mut ranges: Vec<(u32, u32)> = Vec::new();
+	for &line in seen {
+		match ranges.last_mut() {
+			Some((_, end)) if *end + 1 == line => *end = line,
+			_ => ranges.push((line, line)),
+		}
+	}
+	ranges
+}
+
 /// Keep what the session displayed of each version of an evicted history.
 fn retire(state: &mut StoreState, path: &Path, history: &PathHistory) {
 	for version in &history.versions {
@@ -709,13 +799,7 @@ fn retire(state: &mut StoreState, path: &Path, history: &PathHistory) {
 		else {
 			continue;
 		};
-		let mut ranges: Vec<(u32, u32)> = Vec::new();
-		for &line in seen.iter() {
-			match ranges.last_mut() {
-				Some((_, end)) if *end + 1 == line => *end = line,
-				_ => ranges.push((line, line)),
-			}
-		}
+		let ranges = compress_seen_ranges(seen);
 		if ranges.len() > MAX_RETIRED_RANGES {
 			continue;
 		}

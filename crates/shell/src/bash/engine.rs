@@ -28,7 +28,7 @@ pub struct TextError {
 /// Engine-wide settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
-	/// Budget of the compiled-unit cache in bytes (default 32 MiB).
+	/// Budget of the compiled-unit cache in bytes (default 8 MiB).
 	pub unit_cache_bytes: usize,
 	/// Hard limit on shell-level call depth (`FUNCNEST` defaults to unlimited
 	/// below it; default 10 000).
@@ -52,7 +52,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
 	fn default() -> Self {
 		Self {
-			unit_cache_bytes: 32 << 20,
+			unit_cache_bytes: 8 << 20,
 			max_call_depth:   10_000,
 			vpid_base:        Vpid::BASE,
 			platform:         Platform::current(),
@@ -129,10 +129,11 @@ impl Engine {
 			return body.clone();
 		}
 		let body = make(source);
-		self
-			.bodies
-			.lock()
-			.insert(BString::from(source), body.clone());
+		let mut bodies = self.bodies.lock();
+		if bodies.len() >= 1024 {
+			bodies.clear();
+		}
+		bodies.insert(BString::from(source), body.clone());
 		body
 	}
 
@@ -318,7 +319,7 @@ impl Engine {
 		};
 		let unit = Arc::new(unit);
 		let mut texts = self.texts.lock();
-		if texts.len() > 4096 {
+		if texts.len() >= 1024 {
 			texts.clear();
 		}
 		texts.insert(key, Arc::clone(&unit));
