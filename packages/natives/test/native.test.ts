@@ -28,6 +28,7 @@ import {
 	pdfToMarkdown,
 	summarizeCode,
 	supportsLanguage,
+	truncateToTokens,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
@@ -103,6 +104,43 @@ describe("countTokens", () => {
 			expect(typeof n).toBe("number");
 			expect(n).toBeGreaterThan(0);
 		}
+	});
+});
+
+describe("truncateToTokens", () => {
+	it("returns exact UTF-16 prefix lengths across non-monotonic whole words, Unicode, punctuation, and long CJK runs", () => {
+		// Regression: Jev non-monotonic whole-word match (`SEL`=1, `SELE`=2, `SELECT`=1, `SELECTING`=2).
+		const selectCase = `${"1".repeat(31_999)}SELECTING!`;
+		const selectEnd = truncateToTokens(selectCase, 32_000, Encoding.Jev);
+		expect(selectEnd).toBe(32_005);
+		expect(selectCase.slice(31_999, selectEnd)).toBe("SELECT");
+		expect(countTokens(selectCase.slice(0, selectEnd), Encoding.Jev)).toBe(32_000);
+
+		// Surrogate pairs must never split.
+		const emojis = "😀😁😂😃😄😅😆😇😈😉";
+		const emojiEnd = truncateToTokens(emojis, 4, Encoding.Jev);
+		expect(emojiEnd).toBeGreaterThan(0);
+		expect(emojiEnd).toBeLessThan(emojis.length);
+		const lastCode = emojis.charCodeAt(emojiEnd - 1);
+		expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+		expect(countTokens(emojis.slice(0, emojiEnd), Encoding.Jev)).toBeLessThanOrEqual(4);
+
+		// Non-NFC combining marks and mixed punctuation stay within budget and preserve exact prefixes.
+		const mixed = "cafe\u0301!@#$,.;:()[]{} SELECTING! 12345";
+		for (const budget of [1, 3, 8, 15]) {
+			const end = truncateToTokens(mixed, budget, Encoding.Jev);
+			expect(countTokens(mixed.slice(0, end), Encoding.Jev)).toBeLessThanOrEqual(budget);
+		}
+
+		// Long single-piece CJK run spanning multiple 512-byte Jev windows.
+		const longCjk = "人人生而自由在尊严和权利上一律平等".repeat(2_000);
+		const cjkEnd = truncateToTokens(longCjk, 10_000, Encoding.Jev);
+		expect(countTokens(longCjk.slice(0, cjkEnd), Encoding.Jev)).toBeLessThanOrEqual(10_000);
+		expect(countTokens(longCjk.slice(0, cjkEnd + 1), Encoding.Jev)).toBeGreaterThan(10_000);
+
+		const short = "hello world";
+		expect(truncateToTokens(short, 10, Encoding.O200kBase)).toBe(short.length);
+		expect(truncateToTokens(short, 0, Encoding.O200kBase)).toBe(0);
 	});
 });
 

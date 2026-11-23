@@ -54,14 +54,18 @@ impl EvictableBpe {
 		{
 			let guard = self.slot.read();
 			if let Some(enc) = guard.as_ref() {
-				self.last_used_ms.store(crate::memory::now_ms(), Ordering::Relaxed);
+				self
+					.last_used_ms
+					.store(crate::memory::now_ms(), Ordering::Relaxed);
 				return Arc::clone(enc);
 			}
 		}
 		let (loaded, freshly_loaded) = {
 			let mut slot = self.slot.write();
 			if let Some(enc) = slot.as_ref() {
-				self.last_used_ms.store(crate::memory::now_ms(), Ordering::Relaxed);
+				self
+					.last_used_ms
+					.store(crate::memory::now_ms(), Ordering::Relaxed);
 				(Arc::clone(enc), false)
 			} else {
 				let enc = Arc::new(BpeEncoding {
@@ -71,7 +75,9 @@ impl EvictableBpe {
 					ignore_merges: self.ignore_merges,
 				});
 				*slot = Some(Arc::clone(&enc));
-				self.last_used_ms.store(crate::memory::now_ms(), Ordering::Relaxed);
+				self
+					.last_used_ms
+					.store(crate::memory::now_ms(), Ordering::Relaxed);
 				(enc, true)
 			}
 		};

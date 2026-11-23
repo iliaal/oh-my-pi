@@ -159,6 +159,7 @@ export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport
 export const summarizeCodeAsync = nativeBindings.summarizeCodeAsync ?? missingNativeExport("summarizeCodeAsync");
 export const supportsLanguage = nativeBindings.supportsLanguage ?? missingNativeExport("supportsLanguage");
 export const translateWindowsAltGrSequence = nativeBindings.translateWindowsAltGrSequence ?? missingNativeExport("translateWindowsAltGrSequence");
+export const truncateToTokens = nativeBindings.truncateToTokens ?? missingNativeExport("truncateToTokens");
 export const truncateToWidth = nativeBindings.truncateToWidth ?? missingNativeExport("truncateToWidth");
 export const vcsDetachGitDir = nativeBindings.vcsDetachGitDir ?? missingNativeExport("vcsDetachGitDir");
 export const vcsDiscover = nativeBindings.vcsDiscover ?? missingNativeExport("vcsDiscover");

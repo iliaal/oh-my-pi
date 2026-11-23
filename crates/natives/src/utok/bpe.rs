@@ -29,10 +29,12 @@ use std::{
 	cmp::Reverse,
 	collections::{BinaryHeap, HashMap},
 	hash::{BuildHasherDefault, Hash, Hasher},
+	ops::{ControlFlow, Range},
 	sync::atomic::{AtomicU32, Ordering},
 };
 
 use crate::utok::{
+	Encoding,
 	pretoken::{self, Splitter},
 	utf::Unit,
 };
@@ -509,6 +511,260 @@ impl BpeEncoding {
 		});
 		out
 	}
+
+	pub fn truncate_u16(&self, units: &[u16], max_tokens: u32, enc: Encoding) -> usize {
+		truncate_piecewise(enc, &self.splitter, self.nfc, units, max_tokens, |piece, memo| {
+			self.table.count_piece(piece, memo)
+		})
+	}
+}
+
+/// Back off by one UTF-16 code unit when a truncated prefix ends on a high
+/// surrogate (`0xD800..=0xDBFF`) so `text.slice(0, len)` never splits a
+/// surrogate pair.
+#[inline]
+pub(crate) fn snap_utf16_boundary(units: &[u16], mut len: usize) -> usize {
+	if len > 0 && len < units.len() && (0xd800..=0xdbff).contains(&units[len - 1]) {
+		len -= 1;
+	}
+	len
+}
+
+/// Advance `pos` by one UTF-16 scalar boundary (2 units for a valid surrogate
+/// pair, 1 unit otherwise), clamped to `units.len()`.
+#[inline]
+pub(crate) fn next_u16_boundary(units: &[u16], pos: usize) -> usize {
+	if pos >= units.len() {
+		return units.len();
+	}
+	if (0xd800..=0xdbff).contains(&units[pos])
+		&& pos + 1 < units.len()
+		&& (0xdc00..=0xdfff).contains(&units[pos + 1])
+	{
+		pos + 2
+	} else {
+		pos + 1
+	}
+}
+
+/// Step `pos` backward by one UTF-16 scalar boundary (2 units for a valid
+/// surrogate pair, 1 unit otherwise), clamped to `0`.
+#[inline]
+pub(crate) fn prev_u16_boundary(units: &[u16], pos: usize) -> usize {
+	if pos == 0 {
+		return 0;
+	}
+	if pos >= 2
+		&& (0xdc00..=0xdfff).contains(&units[pos - 1])
+		&& (0xd800..=0xdbff).contains(&units[pos - 2])
+	{
+		pos - 2
+	} else {
+		pos - 1
+	}
+}
+
+/// Codepoint lookahead past a binary-search lower bound to catch non-monotonic
+/// whole-word or BPE merge dips (e.g. `"SELE"`=2 vs `"SELECT"`=1).
+const NON_MONOTONIC_LOOKAHEAD: usize = 64;
+/// Pieces up to this UTF-16 length scan backwards from `range.end` so every
+/// non-monotonic prefix is checked exhaustively without binary search.
+const EXACT_BACKSCAN_MAX_UNITS: usize = 64;
+
+/// Exact UTF-16 prefix bisection within `0..=hi`, never ending on half a
+/// surrogate pair, scanning past `lo` for local non-monotonic whole-word/merge
+/// dips, and guaranteeing `enc.count(&units[..len]) <= max_tokens`.
+pub(crate) fn bisect_u16(enc: Encoding, units: &[u16], max_tokens: u32, mut hi: usize) -> usize {
+	let hi_bound = snap_utf16_boundary(units, hi.min(units.len()));
+	if enc.count(&units[..hi_bound]) <= max_tokens {
+		return hi_bound;
+	}
+	hi = hi_bound;
+	let mut lo = 0usize;
+	while hi - lo > 1 {
+		let mid = lo + ((hi - lo) >> 1);
+		if enc.count(&units[..mid]) <= max_tokens {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	let mut len = snap_utf16_boundary(units, lo);
+	while len > 0 && enc.count(&units[..len]) > max_tokens {
+		len = prev_u16_boundary(units, len);
+	}
+	// Non-monotonic tokenizers (whole-word overrides, BPE merges, Claude ladder)
+	// can dip back under `max_tokens` a few codepoints past `lo`. Probe ahead
+	// until well over budget or the lookahead cap.
+	let mut best = len;
+	let mut probe = len;
+	for _ in 0..NON_MONOTONIC_LOOKAHEAD {
+		let next = next_u16_boundary(units, probe);
+		if next == probe || next > hi_bound {
+			break;
+		}
+		probe = next;
+		let c = enc.count(&units[..probe]);
+		if c <= max_tokens {
+			best = probe;
+		} else if c > max_tokens.saturating_add(4) {
+			break;
+		}
+	}
+	best
+}
+
+/// If a truncated prefix ends at a whitespace boundary (`"  " | " hello"`),
+/// cutting off the following word can let leading spaces of the next piece fuse
+/// into the previous whitespace piece without adding a token (`"   "` == 1).
+#[inline]
+pub(crate) fn extend_whitespace_fusion(
+	enc: Encoding,
+	units: &[u16],
+	mut candidate: usize,
+	limit: usize,
+	max_tokens: u32,
+) -> usize {
+	if candidate == 0 || candidate >= limit {
+		return candidate;
+	}
+	let (prev_ch, _) = u16::decode(units, prev_u16_boundary(units, candidate));
+	let (next_ch, _) = u16::decode(units, candidate);
+	if !prev_ch.is_whitespace() || !next_ch.is_whitespace() {
+		return candidate;
+	}
+	let mut probe = candidate;
+	while probe < limit {
+		let (ch, step) = u16::decode(units, probe);
+		if !ch.is_whitespace() {
+			break;
+		}
+		let next = probe + step;
+		if enc.count(&units[..next]) <= max_tokens {
+			candidate = next;
+		} else {
+			break;
+		}
+		probe = next;
+	}
+	candidate
+}
+
+/// Single-pass piece scan with early stop for BPE UTF-16 truncation.
+///
+/// Stops scanning as soon as cumulative piece tokens exceed `max_tokens` so
+/// oversized inputs never scan past the budget, finds the longest valid prefix
+/// inside the crossing piece (accounting for non-monotonic BPE merges and
+/// whitespace fusion), and verifies cross-piece boundaries when `range.start >
+/// 0`.
+pub(crate) fn truncate_piecewise(
+	enc: Encoding,
+	splitter: &Splitter,
+	nfc: bool,
+	units: &[u16],
+	max_tokens: u32,
+	mut count_piece: impl FnMut(&[u8], &mut PieceMemo) -> u32,
+) -> usize {
+	if units.is_empty() || max_tokens == 0 {
+		return 0;
+	}
+	// Non-NFC input changes unit offsets under NFC normalization; fall back
+	// to native UTF-16 bisection over `enc.count`.
+	if nfc && !nfc_quick(units) {
+		return if enc.count(units) <= max_tokens {
+			units.len()
+		} else {
+			bisect_u16(enc, units, max_tokens, units.len())
+		};
+	}
+
+	let (tokens, overflow_range) = PieceMemo::with(|memo| {
+		let mut buf = Vec::new();
+		let mut tokens = 0u32;
+		let mut overflow_range: Option<Range<usize>> = None;
+		let _ = splitter.try_for_each_piece_range(units, &mut |range| {
+			let bytes = piece_bytes(&units[range.clone()], &mut buf);
+			let piece_tokens = count_piece(bytes, memo);
+			if tokens.saturating_add(piece_tokens) > max_tokens {
+				overflow_range = Some(range);
+				return ControlFlow::Break(());
+			}
+			tokens += piece_tokens;
+			ControlFlow::Continue(())
+		});
+		(tokens, overflow_range)
+	});
+
+	let Some(range) = overflow_range else {
+		return units.len();
+	};
+
+	let remaining = max_tokens - tokens;
+	let candidate = PieceMemo::with(|memo| {
+		let mut buf = Vec::new();
+		if remaining == 0 {
+			return range.start;
+		}
+		let span = range.end - range.start;
+		if span <= EXACT_BACKSCAN_MAX_UNITS {
+			let mut pos = prev_u16_boundary(units, range.end);
+			while pos > range.start {
+				let bytes = piece_bytes(&units[range.start..pos], &mut buf);
+				if count_piece(bytes, memo) <= remaining {
+					return pos;
+				}
+				pos = prev_u16_boundary(units, pos);
+			}
+			return range.start;
+		}
+		// Long crossing piece: bisect inside the piece (avoiding O(N) full-prefix
+		// rescans) then check forward for local non-monotonic BPE merge dips.
+		let mut lo = range.start;
+		let mut hi = range.end;
+		while hi - lo > 1 {
+			let mid = lo + ((hi - lo) >> 1);
+			let snapped = snap_utf16_boundary(units, mid);
+			if snapped <= lo {
+				break;
+			}
+			let bytes = piece_bytes(&units[range.start..snapped], &mut buf);
+			if count_piece(bytes, memo) <= remaining {
+				lo = snapped;
+			} else {
+				hi = snapped;
+			}
+		}
+		let mut best = snap_utf16_boundary(units, lo);
+		let mut probe = best;
+		for _ in 0..NON_MONOTONIC_LOOKAHEAD {
+			let next = next_u16_boundary(units, probe);
+			if next == probe || next >= range.end {
+				break;
+			}
+			probe = next;
+			let bytes = piece_bytes(&units[range.start..probe], &mut buf);
+			let c = count_piece(bytes, memo);
+			if c <= remaining {
+				best = probe;
+			} else if c > remaining.saturating_add(4) {
+				break;
+			}
+		}
+		best
+	});
+
+	let candidate = extend_whitespace_fusion(enc, units, candidate, range.end, max_tokens);
+	if range.start == 0 {
+		debug_assert!(
+			enc.count(&units[..candidate]) <= max_tokens,
+			"single-piece truncation exceeded budget"
+		);
+		return candidate;
+	}
+	if enc.count(&units[..candidate]) <= max_tokens {
+		return candidate;
+	}
+	bisect_u16(enc, units, max_tokens, candidate)
 }
 
 /// Normalize/transcode as required, split with `splitter`, and feed each
@@ -555,7 +811,7 @@ fn scan<U: Unit>(splitter: &Splitter, units: &[U], f: &mut impl FnMut(&[u8])) {
 
 /// UTF-8 bytes of one piece: identity for `u8`, otherwise re-encoded into
 /// `buf` (reused across pieces — one allocation per call, amortized nil).
-fn piece_bytes<'a, U: Unit>(piece: &'a [U], buf: &'a mut Vec<u8>) -> &'a [u8] {
+pub(crate) fn piece_bytes<'a, U: Unit>(piece: &'a [U], buf: &'a mut Vec<u8>) -> &'a [u8] {
 	if let Some(bytes) = U::as_utf8(piece) {
 		return bytes;
 	}
@@ -593,7 +849,7 @@ fn decode_lossy<U: Unit>(units: &[U]) -> String {
 
 /// NFC quick-check over the decoded codepoint stream, allocation-free
 /// (conservative: `false` means "may need normalization").
-fn nfc_quick<U: Unit>(units: &[U]) -> bool {
+pub(crate) fn nfc_quick<U: Unit>(units: &[U]) -> bool {
 	struct Cps<'a, U: Unit>(&'a [U], usize);
 	impl<U: Unit> Iterator for Cps<'_, U> {
 		type Item = u32;

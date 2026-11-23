@@ -38,10 +38,17 @@ mod constants;
 mod engine;
 mod normalize;
 
-use std::sync::LazyLock;
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::Duration,
+};
 
 use engine::VocabCore;
 use normalize::{FrameParams, nfc_units, raw_head_space_units, stream_norm, trim_end_ws};
+use parking_lot::RwLock;
 
 use crate::utok::utf::Unit;
 
@@ -72,28 +79,109 @@ pub enum Family {
 	V5Sonnet,
 }
 
-static CORE_V3: LazyLock<VocabCore> = LazyLock::new(|| {
-	let raw = zstd::decode_all(&include_bytes!("../../../data/ctok_v3.bin.zst")[..])
-		.expect("utoken: ctok v3 zstd decode failed");
-	VocabCore::parse(&raw)
-});
+struct EvictableCore {
+	slot:         RwLock<Option<Arc<VocabCore>>>,
+	last_used_ms: AtomicU64,
+	data:         &'static [u8],
+	name:         &'static str,
+}
 
-static CORE_V47: LazyLock<VocabCore> = LazyLock::new(|| {
-	let raw = zstd::decode_all(&include_bytes!("../../../data/ctok_v4_7.bin.zst")[..])
-		.expect("utoken: ctok v4.7 zstd decode failed");
-	VocabCore::parse(&raw)
-});
+impl EvictableCore {
+	const fn new(data: &'static [u8], name: &'static str) -> Self {
+		Self { slot: RwLock::new(None), last_used_ms: AtomicU64::new(0), data, name }
+	}
+
+	fn get(&self) -> Arc<VocabCore> {
+		{
+			let guard = self.slot.read();
+			if let Some(core) = guard.as_ref() {
+				self
+					.last_used_ms
+					.store(crate::memory::now_ms(), Ordering::Relaxed);
+				return Arc::clone(core);
+			}
+		}
+		let (loaded, freshly_loaded) = {
+			let mut slot = self.slot.write();
+			if let Some(core) = slot.as_ref() {
+				self
+					.last_used_ms
+					.store(crate::memory::now_ms(), Ordering::Relaxed);
+				(Arc::clone(core), false)
+			} else {
+				let raw = zstd::decode_all(self.data)
+					.unwrap_or_else(|err| panic!("utoken: {} zstd decode failed: {err}", self.name));
+				let core = Arc::new(VocabCore::parse(&raw));
+				*slot = Some(Arc::clone(&core));
+				self
+					.last_used_ms
+					.store(crate::memory::now_ms(), Ordering::Relaxed);
+				(core, true)
+			}
+		};
+		if freshly_loaded {
+			crate::memory::cache_loaded();
+		}
+		loaded
+	}
+
+	fn release_older_than(&self, min_idle: Duration) -> (bool, Option<Duration>) {
+		let last = self.last_used_ms.load(Ordering::Relaxed);
+		if last == 0 {
+			return (false, None);
+		}
+		let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);
+		let age = crate::memory::now_ms().saturating_sub(last);
+		if age < min_idle_ms {
+			return (false, Some(Duration::from_millis(min_idle_ms - age)));
+		}
+		let dropped = {
+			let mut slot = self.slot.write();
+			let current_last = self.last_used_ms.load(Ordering::Relaxed);
+			if current_last == 0 {
+				return (false, None);
+			}
+			let current_age = crate::memory::now_ms().saturating_sub(current_last);
+			if current_age < min_idle_ms {
+				return (false, Some(Duration::from_millis(min_idle_ms - current_age)));
+			}
+			self.last_used_ms.store(0, Ordering::Relaxed);
+			slot.take()
+		};
+		let released = dropped.is_some();
+		drop(dropped);
+		(released, None)
+	}
+}
+
+static CORE_V3: EvictableCore =
+	EvictableCore::new(include_bytes!("../../../data/ctok_v3.bin.zst"), "ctok v3");
+
+static CORE_V47: EvictableCore =
+	EvictableCore::new(include_bytes!("../../../data/ctok_v4_7.bin.zst"), "ctok v4.7");
+
+/// Drops decoded Claude Aho-Corasick vocabulary automata untouched for at least
+/// `min_idle`. Subsequent calls transparently re-decode from embedded zstd.
+pub(crate) fn release_idle_claude_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
+	let (r3, n3) = CORE_V3.release_older_than(min_idle);
+	let (r47, n47) = CORE_V47.release_older_than(min_idle);
+	let next = match (n3, n47) {
+		(Some(a), Some(b)) => Some(a.min(b)),
+		(a, b) => a.or(b),
+	};
+	(r3 | r47, next)
+}
 
 impl Family {
-	fn core(self) -> &'static VocabCore {
+	fn core(self) -> Arc<VocabCore> {
 		match self {
-			Self::V3 => &CORE_V3,
-			Self::V47 | Self::V5 | Self::V5Sonnet => &CORE_V47,
+			Self::V3 => CORE_V3.get(),
+			Self::V47 | Self::V5 | Self::V5Sonnet => CORE_V47.get(),
 		}
 	}
 
-	fn params(self) -> FrameParams {
-		let mut p = self.core().frame_params();
+	fn params_from(self, core: &VocabCore) -> FrameParams {
+		let mut p = core.frame_params();
 		if matches!(self, Self::V5 | Self::V5Sonnet) {
 			// The 5-series reuses v4.7's vocabulary; only the message frame
 			// differs (ctok's `FAMILIES` overrides plus the live-measured
@@ -119,14 +207,8 @@ impl Family {
 	}
 }
 
-/// Token count of `units` (any UTF flavor) as message *content*: the
-/// min-cost tiling of the marked stream, without the fixed per-message
-/// frame. This is the right quantity for budget estimates that sum
-/// fragments. Valid text counts flavor-invariantly; malformed units decode
-/// permissively as U+FFFD (utf.rs semantics).
-pub fn content_token_count<U: Unit>(units: &[U], family: Family) -> u32 {
-	let core = family.core();
-	let p = family.params();
+fn content_token_count_with<U: Unit>(core: &VocabCore, units: &[U], family: Family) -> u32 {
+	let p = family.params_from(core);
 	let head_space = raw_head_space_units(units);
 	let mut tiler = core.tiler();
 	if p.ladder {
@@ -146,12 +228,23 @@ pub fn content_token_count<U: Unit>(units: &[U], family: Family) -> u32 {
 	}
 }
 
+/// Token count of `units` (any UTF flavor) as message *content*: the
+/// min-cost tiling of the marked stream, without the fixed per-message
+/// frame. This is the right quantity for budget estimates that sum
+/// fragments. Valid text counts flavor-invariantly; malformed units decode
+/// permissively as U+FFFD (utf.rs semantics).
+pub fn content_token_count<U: Unit>(units: &[U], family: Family) -> u32 {
+	let core = family.core();
+	content_token_count_with(&core, units, family)
+}
+
 /// Reconstructed `count_tokens` value for `units` as a single user message:
 /// content tiling plus the measured message frame (ctok's `token_count`).
 // Exercised by the fixture tests; `lib.rs` only routes content counts.
 #[cfg_attr(not(test), allow(dead_code, reason = "used only by fixture tests"))]
 pub fn message_token_count<U: Unit>(units: &[U], family: Family) -> u32 {
-	content_token_count(units, family) + family.params().message_overhead
+	let core = family.core();
+	content_token_count_with(&core, units, family) + family.params_from(&core).message_overhead
 }
 
 #[cfg(test)]

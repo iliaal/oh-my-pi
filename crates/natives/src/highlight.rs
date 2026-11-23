@@ -71,7 +71,8 @@ fn syntax_set() -> Arc<SyntaxSet> {
 	loaded
 }
 
-/// Drops the globally cached [`SyntaxSet`] unconditionally (for tests and immediate flushes).
+/// Drops the globally cached [`SyntaxSet`] unconditionally (for tests and
+/// immediate flushes).
 #[cfg(test)]
 pub(crate) fn release_idle_syntax_set() -> bool {
 	release_idle_syntax_set_older_than(Duration::ZERO).0
@@ -508,10 +509,35 @@ fn highlight_code_impl(code: &str, lang: Option<&str>, colors: &HighlightColors)
 	result
 }
 
+#[inline]
+fn emit_colored_segment<'a>(
+	text: &str,
+	scope_stack: &ScopeStack,
+	palette: &[&'a str; 11],
+	active_color: &mut Option<&'a str>,
+	result: &mut String,
+) {
+	let color_idx = scope_to_color_index(scope_stack);
+	let next_color = palette.get(color_idx).copied().filter(|c| !c.is_empty());
+	if next_color != *active_color {
+		if active_color.is_some() {
+			result.push_str("\x1b[39m");
+		}
+		if let Some(color) = next_color {
+			result.push_str(color);
+		}
+		*active_color = next_color;
+	}
+	result.push_str(text);
+}
+
 /// Highlight `code` line by line, advancing `parse_state`/`scope_stack` and
-/// appending ANSI-colored output to `result`. Because syntect parses strictly
-/// forward, feeding a text in chunks of whole lines produces byte-identical
-/// output to feeding it at once — the contract [`HighlightStream`] relies on.
+/// appending ANSI-colored output to `result`. Coalesces adjacent same-color
+/// spans within each line and closes any active foreground color before line
+/// endings (`\r\n` / `\n`). Because syntect parses strictly forward and color
+/// state resets at every newline, feeding a text in chunks of whole lines
+/// produces byte-identical output to feeding it at once — the contract
+/// [`HighlightStream`] relies on.
 fn highlight_into(
 	code: &str,
 	ss: &SyntaxSet,
@@ -527,24 +553,30 @@ fn highlight_into(
 			continue;
 		};
 
+		let content_len = if line.ends_with("\r\n") {
+			line.len() - 2
+		} else if line.ends_with('\n') {
+			line.len() - 1
+		} else {
+			line.len()
+		};
+
 		let mut prev_end = 0;
+		let mut active_color: Option<&str> = None;
 		for (offset, op) in ops {
-			let offset = offset.min(line.len());
+			let emit_end = offset.min(content_len);
 
 			// Output text BEFORE this operation using current scope
-			if offset > prev_end {
-				let text = &line[prev_end..offset];
-				let color_idx = scope_to_color_index(scope_stack);
-
-				if color_idx < palette.len() && !palette[color_idx].is_empty() {
-					result.push_str(palette[color_idx]);
-					result.push_str(text);
-					result.push_str("\x1b[39m");
-				} else {
-					result.push_str(text);
-				}
+			if emit_end > prev_end {
+				emit_colored_segment(
+					&line[prev_end..emit_end],
+					scope_stack,
+					palette,
+					&mut active_color,
+					result,
+				);
+				prev_end = emit_end;
 			}
-			prev_end = offset;
 
 			// Apply the operation for the NEXT segment, `Clear`/`Restore`
 			// included: a grammar's `clear_scopes` (string interpolation)
@@ -553,19 +585,20 @@ fn highlight_into(
 			let _ = scope_stack.apply(&op);
 		}
 
-		// Output remaining text with current scope
-		if prev_end < line.len() {
-			let text = &line[prev_end..];
-			let color_idx = scope_to_color_index(scope_stack);
-
-			if color_idx < palette.len() && !palette[color_idx].is_empty() {
-				result.push_str(palette[color_idx]);
-				result.push_str(text);
-				result.push_str("\x1b[39m");
-			} else {
-				result.push_str(text);
-			}
+		// Output remaining line content with current scope
+		if prev_end < content_len {
+			emit_colored_segment(
+				&line[prev_end..content_len],
+				scope_stack,
+				palette,
+				&mut active_color,
+				result,
+			);
 		}
+		if active_color.is_some() {
+			result.push_str("\x1b[39m");
+		}
+		result.push_str(&line[content_len..]);
 	}
 }
 
@@ -970,6 +1003,45 @@ mod tests {
 		assert!(release_idle_syntax_set(), "loaded syntax set should evict on idle");
 		let after = highlight_code_impl(code, Some("php"), &colors);
 		assert_eq!(after, before);
+	}
+
+	#[test]
+	fn coalesces_adjacent_same_color_runs_and_keeps_line_endings_outside_sgr() {
+		let colors = test_colors();
+		// Adjacent punctuation (`()` and `";`) and multi-token comments share
+		// palette colors; coalescing must eliminate redundant reset+reopen
+		// transitions of the same color and close active colors before line
+		// endings.
+		let code = "<?php\r\n// comment with $var and TODO\r\nfunction f() {\n    return \"hello \
+		            world\";\n}\n";
+		let out = highlight_code_impl(code, Some("php"), &colors);
+		assert!(out.contains("<p>()\x1b[39m"), "expected coalesced punctuation run in {out:?}");
+		assert!(out.contains("<p>\";\x1b[39m"), "expected coalesced quote+semicolon run in {out:?}");
+		let mut rest = out.as_str();
+		while let Some(reset_idx) = rest.find("\x1b[39m") {
+			let before = &rest[..reset_idx];
+			let after = &rest[reset_idx + "\x1b[39m".len()..];
+			if let Some(open_idx) = before.rfind('<')
+				&& before[open_idx..].len() >= 3
+				&& before.as_bytes()[open_idx + 2] == b'>'
+			{
+				let prev_tag = &before[open_idx..open_idx + 3];
+				assert!(
+					!after.starts_with(prev_tag),
+					"redundant adjacent same-color transition {prev_tag}...\\x1b[39m{prev_tag} in \
+					 {out:?}"
+				);
+			}
+			rest = after;
+		}
+		for line in out.split('\n') {
+			assert!(
+				!line.starts_with("\x1b[39m"),
+				"line ending leaked into colored span (leading reset on next line): {line:?}"
+			);
+		}
+		assert!(out.contains("\r\n"), "CRLF endings must be preserved verbatim: {out:?}");
+		assert!(!out.contains("\r\x1b[39m"), "CR must not sit inside colored span: {out:?}");
 	}
 
 	/// Regression (#15008): `pwsh` fences resolve to PowerShell and keep their

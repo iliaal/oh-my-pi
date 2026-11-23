@@ -3,7 +3,7 @@ import type { Agent, AgentEvent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, JudgmentRequest, NoulAnswer } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { JUDGED_CONTENT_MAX_TOKENS, TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { JUDGED_CONTENT_MAX_TOKENS, judgeRules, TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
@@ -176,5 +176,43 @@ describe("TTSR judged rules", () => {
 		expect(tokens).toBeLessThanOrEqual(JUDGED_CONTENT_MAX_TOKENS);
 		expect(tokens).toBeGreaterThan(JUDGED_CONTENT_MAX_TOKENS - 50);
 		expect(sent[1]).toBe(english);
+	});
+
+	it("preserves exact non-monotonic whole-word prefixes, Unicode boundaries, and mixed punctuation in judgeRules()", async () => {
+		const { judge, requests } = fakeJudge({});
+		const rule = judgedRule("exact-prefix", { question: HAS_TODO, scope: ["text"] });
+		const selectInput = `${"1".repeat(JUDGED_CONTENT_MAX_TOKENS - 1)}SELECTING!`;
+		const surrogateInput = `${"1".repeat(JUDGED_CONTENT_MAX_TOKENS - 2)}😀😁😂😃`;
+		const punctuationInput = `${"a,b;c:d!e?f(g)[h] ".repeat(3_500)}SELECTING!`;
+		const singlePieceCjk = "人人生而自由在尊严和权利上一律平等".repeat(2_500);
+
+		for (const content of [selectInput, surrogateInput, punctuationInput, singlePieceCjk]) {
+			await judgeRules(judge, { content, context: { source: "text" }, subject: "reply" }, [
+				{ rule, question: HAS_TODO },
+			]);
+		}
+
+		const [sentSelect, sentSurrogate, sentPunctuation, sentCjk] = requests.map(sentContent);
+		// Exact non-monotonic whole-word retention: `SELECT` fits in 1 token (32,000 total).
+		expect(sentSelect.length).toBe(JUDGED_CONTENT_MAX_TOKENS - 1 + "SELECT".length);
+		expect(sentSelect.endsWith("SELECT")).toBe(true);
+		expect(countTokens(sentSelect, Encoding.Jev)).toBe(JUDGED_CONTENT_MAX_TOKENS);
+
+		// Surrogate boundary must never end on a lone high surrogate.
+		expect(surrogateInput.startsWith(sentSurrogate)).toBe(true);
+		const lastUnit = sentSurrogate.charCodeAt(sentSurrogate.length - 1);
+		expect(lastUnit >= 0xd800 && lastUnit <= 0xdbff).toBe(false);
+		expect(countTokens(sentSurrogate, Encoding.Jev)).toBeLessThanOrEqual(JUDGED_CONTENT_MAX_TOKENS);
+
+		// Mixed punctuation and single-piece CJK stay maximal within budget.
+		expect(punctuationInput.startsWith(sentPunctuation)).toBe(true);
+		expect(countTokens(sentPunctuation, Encoding.Jev)).toBeLessThanOrEqual(JUDGED_CONTENT_MAX_TOKENS);
+		expect(countTokens(sentPunctuation, Encoding.Jev)).toBeGreaterThan(JUDGED_CONTENT_MAX_TOKENS - 10);
+
+		expect(singlePieceCjk.startsWith(sentCjk)).toBe(true);
+		expect(countTokens(sentCjk, Encoding.Jev)).toBeLessThanOrEqual(JUDGED_CONTENT_MAX_TOKENS);
+		expect(countTokens(singlePieceCjk.slice(0, sentCjk.length + 1), Encoding.Jev)).toBeGreaterThan(
+			JUDGED_CONTENT_MAX_TOKENS,
+		);
 	});
 });

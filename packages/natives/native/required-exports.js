@@ -131,6 +131,7 @@ export const REQUIRED_NATIVE_EXPORTS = Object.freeze([
 	"summarizeCodeAsync",
 	"supportsLanguage",
 	"translateWindowsAltGrSequence",
+	"truncateToTokens",
 	"truncateToWidth",
 	"vcsDetachGitDir",
 	"vcsDiscover",

@@ -4717,6 +4717,16 @@ export interface TextPredictorOptions {
 export declare function translateWindowsAltGrSequence(data: string): string | null
 
 /**
+ * UTF-16 code-unit length of the longest prefix of `input` whose token count
+ * is at most `max_tokens`, never ending on half a surrogate pair.
+ *
+ * Slice the original JS string with `input.slice(0, len)` (or keep `input`
+ * unchanged when `len === input.length`). Replaces multi-crossing JS binary
+ * searches over `countTokens(text.slice(0, mid))`.
+ */
+export declare function truncateToTokens(input: string, maxTokens: number, encoding?: Encoding | undefined | null): number
+
+/**
  * Truncate text to a visible width, preserving ANSI codes.
  *
  * Pads with spaces when requested.
