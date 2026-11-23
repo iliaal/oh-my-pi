@@ -6,6 +6,8 @@ export interface EmbeddedAddonFile {
 	size: number;
 	/** SHA-256 hex digest of the decompressed addon bytes, when emitted by embed-native. */
 	sha256?: string;
+	/** Build-time xxHash64 (hex) of the decompressed addon; names its extraction directory when `sha256` is absent. */
+	hash?: string;
 	/** Embedded zstd frame holding the addon bytes. */
 	zstdPath: string;
 }
@@ -100,6 +102,31 @@ export function embeddedAddonTargetFilename(file: Pick<EmbeddedAddonFile, "filen
 /** Decompress every manifest addon missing or wrong-sized in `targetDir`; returns the paths written. */
 export function extractEmbeddedAddons(input: ExtractEmbeddedAddonsInput): string[];
 
+/** Cache path for SHA-256, xxHash-only, or legacy embedded manifests. */
+export function embeddedAddonPath(targetDir: string, file: EmbeddedAddonFile): string;
+
+export interface PruneStaleEmbeddedAddonsInput {
+	targetDir: string;
+	/** Hashes of the running binary's addons, whose directories are kept. */
+	keepHashes: string[];
+}
+
+/** Best-effort removal of other builds' `embedded-<hash>` directories; returns the directories removed. */
+export function pruneStaleEmbeddedAddons(input: PruneStaleEmbeddedAddonsInput): string[];
+
+export interface ResolveRuntimeCandidatesInput {
+	candidates: string[];
+	versionedDir: string;
+	/** True when the binary embeds an addon for this platform and version. */
+	hasEmbedded: boolean;
+	/** This build's hash-path candidates, probed first. */
+	embedded: string[];
+	staged: string | null;
+}
+
+/** `loadNative`'s probe order; drops the shared `versionedDir/<filename>` paths when `hasEmbedded`. */
+export function resolveRuntimeCandidates(input: ResolveRuntimeCandidatesInput): string[];
+
 export interface SelectCpuVariantInput {
 	arch: string;
 	override: "modern" | "baseline" | null | undefined;
@@ -173,20 +200,6 @@ export function missingNativeClass(
 	symbolName: string,
 	addon?: NativeAddonStatus | null,
 ): (new (...args: unknown[]) => never) | undefined;
-
-/** Notice a workspace tree prints when its addon is from another release. */
-export function staleWorkspaceAddonNotice(addon: NativeAddonStatus): string;
-
-/**
- * Write {@link staleWorkspaceAddonNotice} once, from the main thread, and only
- * on a workspace load. The latch is per loaded copy of this module. Returns
- * whether this call wrote it.
- */
-export function reportStaleWorkspaceAddon(
-	ctx: { isWorkspaceLoad: boolean },
-	addon: NativeAddonStatus,
-	deps?: { write?: (text: string) => void; state?: { reported: boolean } },
-): boolean;
 
 /** Actionable text for {@link missingNativeExport}. */
 export function missingNativeExportMessage(symbolName: string, addon?: NativeAddonStatus | null): string;

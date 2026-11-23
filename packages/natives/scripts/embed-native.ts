@@ -95,7 +95,8 @@ export async function embeddedAddonFiles({
 	);
 	const files = available.map(({ variant, filename, bytes }, index) => {
 		const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-		return `{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, sha256: ${JSON.stringify(sha256)}, zstdPath: zstdPath${index} }`;
+		const hash = Bun.hash.xxHash64(bytes).toString(16).padStart(16, "0");
+		return `{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, sha256: ${JSON.stringify(sha256)}, hash: ${JSON.stringify(hash)}, zstdPath: zstdPath${index} }`;
 	});
 	const manifest = `${imports.join("\n")}
 

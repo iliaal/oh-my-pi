@@ -77,6 +77,7 @@ describe("native addon embedding", () => {
 					filename: "pi_natives.win32-arm64.node",
 					size: addon.length,
 					sha256: expectedSha256,
+					hash: Bun.hash.xxHash64(addon).toString(16).padStart(16, "0"),
 					zstdPath: path.join(await fs.realpath(outDir), "pi_natives.win32-arm64.node.zst"),
 				},
 			]);
@@ -412,8 +413,8 @@ describe("native addon embedding", () => {
 					stderr: "ignore",
 				});
 				expect(await child.exited).toBe(0);
-				const extracted = (await fs.readdir(path.join(cache, packageJson.version)))
-					.filter(filename => filename.endsWith(".node"))
+				const extracted = (await fs.readdir(path.join(cache, packageJson.version), { recursive: true }))
+					.filter(file => file.endsWith(".node"))
 					.sort();
 				expect(extracted).toEqual(
 					(variant === "modern"
@@ -450,8 +451,8 @@ describe("native addon embedding", () => {
 				for (const file in embedded) {
 					const base = path.basename(file);
 					if (legacyNoSha && base === "embedded-addon.js") {
-						// Strip sha256 to simulate a pre-digest compiled binary sharing the same release version.
-						const text = (embedded[file] as string).replace(/,\s*sha256:\s*"[^"]+"/g, "");
+						// Earlier, unkeyed manifests carried neither build digest.
+						const text = (embedded[file] as string).replace(/,\s*(?:sha256|hash):\s*"[^"]+"/g, "");
 						expect(text).not.toContain("sha256");
 						files[path.join(manifestDir, base)] = text;
 					} else {
