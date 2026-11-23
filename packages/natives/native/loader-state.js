@@ -451,7 +451,15 @@ function selectEmbeddedAddonFile(selectedVariant) {
 }
 
 function isSafeEmbeddedAddonFilename(filename) {
-	return filename.length > 0 && path.basename(filename) === filename && !filename.includes("/") && !filename.includes("\\");
+	return (
+		typeof filename === "string" &&
+		filename.length > 0 &&
+		filename !== "." &&
+		filename !== ".." &&
+		path.basename(filename) === filename &&
+		!filename.includes("/") &&
+		!filename.includes("\\")
+	);
 }
 
 function sha256Hex(bytes) {
@@ -462,7 +470,17 @@ function sha256Hex(bytes) {
 	return crypto.createHash("sha256").update(bytes).digest("hex");
 }
 
-const EMBEDDED_ADDON_RACY_STAMP_WINDOW_NS = 2_000_000_000n;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const LINK_UNSUPPORTED_CODES = new Set([
+	"EPERM",
+	"EACCES",
+	"ENOTSUP",
+	"EOPNOTSUPP",
+	"ENOSYS",
+	"EXDEV",
+	"EINVAL",
+	"EMLINK",
+]);
 const embeddedAddonIsolateId = Math.random().toString(36).slice(2, 10);
 let embeddedAddonTempNonce = 0;
 
@@ -471,117 +489,127 @@ function nextEmbeddedAddonTempPath(basePath) {
 	return `${basePath}.tmp.${process.pid}.${embeddedAddonIsolateId}.${Date.now()}.${embeddedAddonTempNonce}`;
 }
 
-function embeddedAddonMetaPath(targetPath) {
-	return `${targetPath}.sha256`;
+/**
+ * Content-addressed filename for an embedded addon entry.
+ *
+ * Manifest entries with a SHA-256 digest publish to an immutable digest-named
+ * file (`<stem>.<sha256[0..16]>.node`) so concurrent or coexisting builds that
+ * share one release version never overwrite each other's mapped inode or force
+ * re-extraction on deploy/rollback. Legacy manifests without `sha256` keep
+ * `file.filename`.
+ *
+ * @param {{ filename: string; sha256?: string }} file
+ * @returns {string}
+ */
+export function embeddedAddonTargetFilename(file) {
+	if (file.sha256 === undefined) return file.filename;
+	if (typeof file.sha256 !== "string" || !SHA256_HEX_RE.test(file.sha256)) {
+		throw new Error(`Invalid embedded addon sha256 for ${file.filename}: ${String(file.sha256)}`);
+	}
+	if (file.filename.endsWith(".node")) {
+		return `${file.filename.slice(0, -".node".length)}.${file.sha256.slice(0, 16)}.node`;
+	}
+	return `${file.filename}.${file.sha256.slice(0, 16)}`;
 }
 
-function formatEmbeddedAddonMeta(sha256, stat) {
-	return `${sha256} ${stat.size} ${stat.ino} ${stat.dev} ${stat.mtimeNs} ${stat.ctimeNs}`;
-}
-
-function sameEmbeddedAddonStat(a, b) {
-	return (
-		a.size === b.size &&
-		a.ino === b.ino &&
-		a.dev === b.dev &&
-		a.mtimeNs === b.mtimeNs &&
-		a.ctimeNs === b.ctimeNs
-	);
-}
-
-// Git's racy-clean rule: stats younger than 2s are never memoized or trusted
-// from a sidecar because coarse-timestamp filesystems can leave the full stat
-// unchanged across an in-place same-size rewrite in the same tick.
-function isEmbeddedAddonStatRacy(stat, checkedAtMs) {
-	const changedNs = stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs;
-	return BigInt(checkedAtMs) * 1_000_000n - changedNs < EMBEDDED_ADDON_RACY_STAMP_WINDOW_NS;
-}
-
-function removeEmbeddedAddonMeta(targetPath) {
+/**
+ * Inspect whether `targetPath` is already published as a regular file with the
+ * expected byte size.
+ * @returns {"current" | "missing" | "mismatch"}
+ */
+function inspectPublishedEmbeddedAddon(targetPath, file) {
 	try {
-		fs.unlinkSync(embeddedAddonMetaPath(targetPath));
-	} catch {
-		// Best-effort cleanup only.
+		const stat = fs.lstatSync(targetPath, { bigint: true });
+		if (stat.isFile() && Number.isInteger(file.size) && stat.size === BigInt(file.size)) {
+			return "current";
+		}
+		return "mismatch";
+	} catch (err) {
+		if (err && err.code === "ENOENT") return "missing";
+		throw err;
 	}
 }
 
-function writeEmbeddedAddonMeta(targetPath, sha256, expectedStat, checkedAtMs) {
-	try {
-		if (isEmbeddedAddonStatRacy(expectedStat, checkedAtMs)) return;
-		const stat = fs.statSync(targetPath, { bigint: true });
-		if (!stat.isFile() || !sameEmbeddedAddonStat(stat, expectedStat)) return;
-		const metaPath = embeddedAddonMetaPath(targetPath);
-		const tempPath = nextEmbeddedAddonTempPath(metaPath);
+/**
+ * Publish verified addon bytes atomically without rewriting an already-published
+ * immutable path. Uses create-exclusive hardlink (`linkSync`) for digest-keyed
+ * entries so concurrent writers never replace a live inode, re-checking
+ * `"current"` right before and on failure of any `renameSync` fallback (e.g.
+ * healing a wrong-sized corrupt entry or filesystems without hardlinks, plus
+ * Windows locked-file `EPERM`/`EBUSY`/`EACCES` when a peer publishes and maps
+ * `targetPath` first).
+ *
+ * @returns {boolean} true if this call published `targetPath`, false if a peer already published it.
+ */
+function publishEmbeddedAddonFile(targetPath, content, file) {
+	const tempPath = nextEmbeddedAddonTempPath(targetPath);
+	let tempConsumed = false;
+	const guardedRename = () => {
+		if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") {
+			return false;
+		}
 		try {
-			fs.writeFileSync(tempPath, formatEmbeddedAddonMeta(sha256, stat), "utf8");
-			fs.renameSync(tempPath, metaPath);
-		} catch {
+			fs.renameSync(tempPath, targetPath);
+			tempConsumed = true;
+			return true;
+		} catch (renameErr) {
+			if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") {
+				return false;
+			}
+			throw renameErr;
+		}
+	};
+	try {
+		fs.writeFileSync(tempPath, content, { mode: 0o755 });
+		if (file.sha256 !== undefined) {
+			if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") {
+				return false;
+			}
+			try {
+				fs.linkSync(tempPath, targetPath);
+				return true;
+			} catch (err) {
+				const code = err && typeof err === "object" ? err.code : undefined;
+				if (code === "EEXIST") {
+					return guardedRename();
+				}
+				if (typeof code === "string" && LINK_UNSUPPORTED_CODES.has(code)) {
+					return guardedRename();
+				}
+				throw err;
+			}
+		}
+		return guardedRename();
+	} finally {
+		if (!tempConsumed) {
 			try {
 				fs.unlinkSync(tempPath);
 			} catch {
 				// Best-effort cleanup only.
 			}
 		}
-	} catch {
-		// Sidecar is an optimization only; content hash remains authoritative.
-	}
-}
-
-function isEmbeddedAddonFileCurrent(targetPath, file) {
-	try {
-		const checkedAtMs = Date.now();
-		const stat = fs.statSync(targetPath, { bigint: true });
-		if (!stat.isFile() || !Number.isInteger(file.size) || stat.size !== BigInt(file.size)) return false;
-		if (!file.sha256) return true;
-		if (!isEmbeddedAddonStatRacy(stat, checkedAtMs)) {
-			const expectedMeta = formatEmbeddedAddonMeta(file.sha256, stat);
-			try {
-				if (fs.readFileSync(embeddedAddonMetaPath(targetPath), "utf8").trim() === expectedMeta) {
-					return true;
-				}
-			} catch {
-				// Fall through to authoritative content hash check.
-			}
-		}
-		if (sha256Hex(fs.readFileSync(targetPath)) !== file.sha256) return false;
-		writeEmbeddedAddonMeta(targetPath, file.sha256, stat, checkedAtMs);
-		return true;
-	} catch (err) {
-		if (err && err.code === "ENOENT") return false;
-		throw err;
-	}
-}
-
-function writeEmbeddedAddonFile(targetPath, content) {
-	const tempPath = nextEmbeddedAddonTempPath(targetPath);
-	try {
-		fs.writeFileSync(tempPath, content, { mode: 0o755 });
-		fs.renameSync(tempPath, targetPath);
-	} catch (err) {
-		try {
-			fs.unlinkSync(tempPath);
-		} catch {
-			// Best-effort cleanup only.
-		}
-		throw err;
 	}
 }
 
 export function extractEmbeddedAddons({ files, targetDir }) {
 	for (const file of files) {
 		if (!isSafeEmbeddedAddonFilename(file.filename)) {
-			throw new Error(`Unsafe embedded addon filename: ${file.filename}`);
+			throw new Error(`Unsafe embedded addon filename: ${String(file.filename)}`);
+		}
+		if (file.sha256 !== undefined) {
+			embeddedAddonTargetFilename(file);
 		}
 	}
 	const writtenPaths = [];
 	for (const file of files) {
-		const targetPath = path.join(targetDir, file.filename);
-		if (isEmbeddedAddonFileCurrent(targetPath, file)) continue;
+		const targetFilename = embeddedAddonTargetFilename(file);
+		const targetPath = path.join(targetDir, targetFilename);
+		if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") continue;
 		const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
 		if (content.length !== file.size) {
 			throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 		}
-		if (file.sha256) {
+		if (file.sha256 !== undefined) {
 			const actualHash = sha256Hex(content);
 			if (actualHash !== file.sha256) {
 				throw new Error(
@@ -589,9 +617,9 @@ export function extractEmbeddedAddons({ files, targetDir }) {
 				);
 			}
 		}
-		writeEmbeddedAddonFile(targetPath, content);
-		removeEmbeddedAddonMeta(targetPath);
-		writtenPaths.push(targetPath);
+		if (publishEmbeddedAddonFile(targetPath, content, file)) {
+			writtenPaths.push(targetPath);
+		}
 	}
 	return writtenPaths;
 }
@@ -600,7 +628,35 @@ function maybeExtractEmbeddedAddon(ctx, errors, file = selectEmbeddedAddonFile(c
 	if (!ctx.isCompiledBinary || !embeddedAddon) return null;
 	if (embeddedAddon.platformTag !== ctx.platformTag || embeddedAddon.version !== ctx.packageVersion) return null;
 	if (!file) return null;
-	const targetPath = path.join(ctx.versionedDir, file.filename);
+
+	let targetPath;
+	try {
+		if (!isSafeEmbeddedAddonFilename(file.filename)) {
+			throw new Error(`Unsafe embedded addon filename: ${String(file.filename)}`);
+		}
+		targetPath = path.join(ctx.versionedDir, embeddedAddonTargetFilename(file));
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		errors.push(`embedded addon manifest (${String(file.filename)}): ${message}`);
+		return null;
+	}
+
+	// If this immutable addon is already published on disk, keep it usable even
+	// when `versionedDir` is read-only and refreshing its mtime fails.
+	try {
+		if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") {
+			try {
+				prepareNativeVersionDir(ctx.versionedDir);
+			} catch {
+				// Best-effort mtime refresh only.
+			}
+			return targetPath;
+		}
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		errors.push(`embedded addon stat (${file.filename}): ${message}`);
+		return null;
+	}
 
 	startupMarker("native:extractEmbeddedAddon:start");
 	try {
@@ -1179,19 +1235,50 @@ export function loadNative() {
 	const ctx = initLoaderContext();
 
 	const errors = [];
-	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, errors);
-	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
-	const prepended = [embeddedCandidate, stagedCandidate].filter(c => typeof c === "string");
-	const runtimeCandidates = prepended.length > 0 ? [...prepended, ...ctx.candidates] : ctx.candidates;
-	const fallbackEmbeddedFile =
-		ctx.selectedVariant === "modern" && embeddedAddon
-			? embeddedAddon.files.find(file => file.variant === "baseline")
+	const hasMatchingEmbedded =
+		ctx.isCompiledBinary &&
+		embeddedAddon &&
+		embeddedAddon.platformTag === ctx.platformTag &&
+		embeddedAddon.version === ctx.packageVersion;
+	const primaryEmbeddedFile = hasMatchingEmbedded ? selectEmbeddedAddonFile(ctx.selectedVariant) : null;
+	const rawFallbackEmbeddedFile =
+		hasMatchingEmbedded && ctx.selectedVariant === "modern"
+			? embeddedAddon.files.find(file => file.variant === "baseline") || null
 			: null;
-	const fallbackEmbeddedPath = fallbackEmbeddedFile && path.join(ctx.versionedDir, fallbackEmbeddedFile.filename);
+	const fallbackEmbeddedFile =
+		rawFallbackEmbeddedFile && rawFallbackEmbeddedFile !== primaryEmbeddedFile ? rawFallbackEmbeddedFile : null;
+
+	const embeddedCandidate = primaryEmbeddedFile ? maybeExtractEmbeddedAddon(ctx, errors, primaryEmbeddedFile) : null;
+	let fallbackEmbeddedPath = null;
+	if (fallbackEmbeddedFile) {
+		try {
+			if (!isSafeEmbeddedAddonFilename(fallbackEmbeddedFile.filename)) {
+				throw new Error(`Unsafe embedded addon filename: ${String(fallbackEmbeddedFile.filename)}`);
+			}
+			fallbackEmbeddedPath = path.join(ctx.versionedDir, embeddedAddonTargetFilename(fallbackEmbeddedFile));
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			errors.push(`embedded addon manifest (${String(fallbackEmbeddedFile.filename)}): ${message}`);
+		}
+	}
+
+	// A digest-keyed compiled binary only loads its own immutable digest-named
+	// embedded addon(s); it must never fall back to an un-digested same-version
+	// addon belonging to a coexisting older build in `versionedDir`.
+	const isDigestKeyedEmbedded =
+		Boolean(primaryEmbeddedFile && primaryEmbeddedFile.sha256 !== undefined) ||
+		Boolean(fallbackEmbeddedFile && fallbackEmbeddedFile.sha256 !== undefined);
+	const stagedCandidate = embeddedCandidate || isDigestKeyedEmbedded ? null : maybeStageNodeModulesAddon(ctx, errors);
+	const prepended = [embeddedCandidate, fallbackEmbeddedPath, stagedCandidate].filter(c => typeof c === "string");
+	const runtimeCandidates = isDigestKeyedEmbedded
+		? [...new Set(prepended)]
+		: prepended.length > 0
+			? [...new Set([...prepended, ...ctx.candidates])]
+			: ctx.candidates;
 
 	for (const candidate of runtimeCandidates) {
 		if (fallbackEmbeddedFile && candidate === fallbackEmbeddedPath) {
-			maybeExtractEmbeddedAddon(ctx, errors, fallbackEmbeddedFile);
+			if (!maybeExtractEmbeddedAddon(ctx, errors, fallbackEmbeddedFile)) continue;
 		}
 		try {
 			startupMarker(`native:require:${path.basename(candidate)}`);
@@ -1201,7 +1288,7 @@ export function loadNative() {
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
 			reportStaleWorkspaceAddon(ctx, loadedAddon);
-	        cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			startupMarker("native:loadNative:done");
 			return bindings;
 		} catch (err) {

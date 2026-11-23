@@ -94,6 +94,9 @@ export interface ExtractEmbeddedAddonsInput {
 	targetDir: string;
 }
 
+/** Content-addressed cache filename for an embedded addon entry (`<stem>.<sha256[0..16]>.node` when `sha256` is set). */
+export function embeddedAddonTargetFilename(file: Pick<EmbeddedAddonFile, "filename" | "sha256">): string;
+
 /** Decompress every manifest addon missing or wrong-sized in `targetDir`; returns the paths written. */
 export function extractEmbeddedAddons(input: ExtractEmbeddedAddonsInput): string[];
 
