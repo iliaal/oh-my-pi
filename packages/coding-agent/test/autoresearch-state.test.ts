@@ -629,15 +629,20 @@ describe("autoresearch tool-call hook", () => {
 	it("restores the autoresearch widget on resume when a completed first run is pending log", async () => {
 		const dir = makeTempDir().path();
 		const storage = await openAutoresearchStorage(dir);
-		const session = storage.createSession({
+		const session = storage.openSession({
 			name: "pending-first-run",
 			primaryMetric: "ms",
 			metricUnit: "ms",
 			direction: "lower",
 			goal: "speed up parser",
+			preferredCommand: null,
 			branch: null,
+			baselineCommit: null,
+			maxIterations: null,
 			scopePaths: [],
 			offLimits: [],
+			constraints: [],
+			secondaryMetrics: [],
 		});
 		const now = Date.now();
 		const run = storage.insertRun({
@@ -702,8 +707,11 @@ describe("autoresearch tool-call hook", () => {
 		expect(sessionStart).toBeDefined();
 		await sessionStart?.({}, ctx);
 		// Wait for the lazy dashboard module import + widget render to settle.
-		await vi.waitFor(() => {
-			expect(widgetCalls.some(call => call.key === "autoresearch" && call.content !== undefined)).toBe(true);
-		});
+		const deadline = Date.now() + 5_000;
+		while (!widgetCalls.some(call => call.key === "autoresearch" && call.content !== undefined)) {
+			if (Date.now() >= deadline) break;
+			await Bun.sleep(5);
+		}
+		expect(widgetCalls.some(call => call.key === "autoresearch" && call.content !== undefined)).toBe(true);
 	});
 });

@@ -326,7 +326,9 @@ impl WasmGrammar {
 		{
 			let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
 			if let Some(language) = guard.as_ref() {
-				self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+				self
+					.last_used_ms
+					.store(monotonic_now_ms(), Ordering::Relaxed);
 				return Ok(language.clone());
 			}
 		}
@@ -340,7 +342,9 @@ impl WasmGrammar {
 		{
 			let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
 			if let Some(language) = guard.as_ref() {
-				self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+				self
+					.last_used_ms
+					.store(monotonic_now_ms(), Ordering::Relaxed);
 				return Ok(language.clone());
 			}
 		}
@@ -358,11 +362,15 @@ impl WasmGrammar {
 			let (chosen, discarded) = {
 				let mut guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
 				if let Some(existing) = guard.as_ref() {
-					self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+					self
+						.last_used_ms
+						.store(monotonic_now_ms(), Ordering::Relaxed);
 					(existing.clone(), Some(language))
 				} else {
 					*guard = Some(language.clone());
-					self.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+					self
+						.last_used_ms
+						.store(monotonic_now_ms(), Ordering::Relaxed);
 					(language, None)
 				}
 			};

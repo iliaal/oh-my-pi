@@ -793,7 +793,10 @@ async fn seen_line_guard_and_unrelated_insertion_survive_intervening_files() {
 			.expect_err("edit to undisplayed short line must be rejected")
 			.to_string();
 		assert!(
-			err.contains("unseen") || err.contains("never displayed") || err.contains("was not shown") || err.contains("line 4"),
+			err.contains("unseen")
+				|| err.contains("never displayed")
+				|| err.contains("was not shown")
+				|| err.contains("line 4"),
 			"intervening={intervening}: unexpected error: {err}"
 		);
 		assert_eq!(workspace.read("target.txt").as_deref(), Some(TARGET_TEXT));
@@ -832,7 +835,8 @@ async fn seen_line_guard_and_unrelated_insertion_survive_intervening_files() {
 	let shifted = format!("header1\nheader2\n{TARGET_TEXT}");
 	workspace.write("remap.txt", &shifted);
 
-	// Stale edit targeting undisplayed line 4 under the old tag must still be rejected.
+	// Stale edit targeting undisplayed line 4 under the old tag must still be
+	// rejected.
 	let unseen_err = workspace
 		.apply_json(
 			&json!({
@@ -843,13 +847,11 @@ async fn seen_line_guard_and_unrelated_insertion_survive_intervening_files() {
 		.await
 		.expect_err("stale edit to unseen line after unrelated insertion must be rejected")
 		.to_string();
-	assert!(
-		!unseen_err.is_empty(),
-		"expected rejection for unseen line under stale tag"
-	);
+	assert!(!unseen_err.is_empty(), "expected rejection for unseen line under stale tag");
 	assert_eq!(workspace.read("remap.txt").as_deref(), Some(shifted.as_str()));
 
-	// Stale edit targeting displayed line 2 ("beta") remaps cleanly past the insertion.
+	// Stale edit targeting displayed line 2 ("beta") remaps cleanly past the
+	// insertion.
 	workspace
 		.apply_json(
 			&json!({

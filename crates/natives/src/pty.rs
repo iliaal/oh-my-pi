@@ -467,11 +467,16 @@ impl PtySession {
 			// Run the PTY control loop on a dedicated OS thread rather than
 			// Tokio's bounded blocking pool so long-lived PTYs never starve
 			// short `spawn_blocking` tasks or subsequent PTY starts.
+			// Enter the active Tokio runtime handle on that thread because
+			// `drive_pty` spawns async cancel and output-pump tasks via
+			// `napi::tokio::spawn`.
+			let rt_handle = napi::tokio::runtime::Handle::current();
 			let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 			let spawn_res = std::thread::Builder::new()
 				.name("pi-pty-ctrl".into())
 				.stack_size(256 * 1024)
 				.spawn(move || {
+					let _guard = rt_handle.enter();
 					let _ = done_tx.send(run(control_tx, control_rx, ct));
 				});
 			let run_result = match spawn_res {
@@ -479,7 +484,9 @@ impl PtySession {
 					.await
 					.map_err(|err| Error::from_reason(format!("PTY execution task failed: {err}")))
 					.flatten(),
-				Err(err) => Err(Error::from_reason(format!("Failed to spawn PTY control thread: {err}"))),
+				Err(err) => {
+					Err(Error::from_reason(format!("Failed to spawn PTY control thread: {err}")))
+				},
 			};
 
 			let mut guard = core.lock();

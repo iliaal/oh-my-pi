@@ -1830,7 +1830,9 @@ describe("ChainJudge", () => {
 		};
 		const settings = Settings.isolated({
 			"models.noJudge": true,
-			modelRoles: { judge: `${JEV_PREVIEW.provider}/${JEV_PREVIEW.id},${OPENROUTER_JEV.provider}/${OPENROUTER_JEV.id}` },
+			modelRoles: {
+				judge: `${JEV_PREVIEW.provider}/${JEV_PREVIEW.id},${OPENROUTER_JEV.provider}/${OPENROUTER_JEV.id}`,
+			},
 		});
 		const registry = makeRegistry([JEV_PREVIEW, OPENROUTER_JEV, openrouterChat], {
 			typesafe: "ts-key",

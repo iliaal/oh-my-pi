@@ -213,7 +213,9 @@ pub fn reap_child(env: &Env, pid: i32) -> Result<PromiseRaw<'_, RawExit>> {
 			.spawn(move || {
 				let _ = done_tx.send(wait_child(pid));
 			})
-			.map_err(|error| Error::new(Status::GenericFailure, format!("reapChild {pid}: {error}")))?;
+			.map_err(|error| {
+				Error::new(Status::GenericFailure, format!("reapChild {pid}: {error}"))
+			})?;
 		done_rx
 			.await
 			.map_err(|error| Error::from_reason(format!("reapChild task failed: {error}")))?

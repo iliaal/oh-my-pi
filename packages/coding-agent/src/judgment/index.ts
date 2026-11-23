@@ -400,7 +400,12 @@ function unfitBox(box: BoxEdges, content: BoxEdges): BoxEdges {
 	return { top: y(box.top), bottom: y(box.bottom), left: x(box.left), right: x(box.right) };
 }
 
-function judgeCandidatePool(settings: Settings, registry: ModelRegistry, sessionModel?: Model): Model[] {
+function judgeCandidatePool(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionModel?: Model,
+	extraSelector?: string,
+): Model[] {
 	if (cfgNoJudge.get(settings) || cfgOffline.get(settings)) {
 		const provider = sessionModel?.provider;
 		if (!provider) return [];
@@ -424,7 +429,9 @@ function judgeCandidatePool(settings: Settings, registry: ModelRegistry, session
 	const fallbackSelectors = Array.isArray(configuredFallbacks)
 		? configuredFallbacks
 		: (roleDefaultModels().judge ?? []);
-	const rawSelectors = [primarySelector, ...fallbackSelectors];
+	const rawSelectors = extraSelector
+		? [primarySelector, ...fallbackSelectors, extraSelector]
+		: [primarySelector, ...fallbackSelectors];
 	const providers = new Set<string>();
 	const requestedPairs: Array<{ provider: string; modelId: string }> = [];
 	let allProviderQualified = true;
@@ -837,7 +844,8 @@ export class ChainJudge implements Judge {
 		const selector = leadModel?.trim();
 		if (!selector) return cached;
 		if (this.#lead?.source === cached) return this.#lead;
-		const resolved = resolveModelRoleValue(selector, cached.pool, { settings });
+		const leadPool = judgeCandidatePool(settings, registry, sessionModel, selector);
+		const resolved = resolveModelRoleValue(selector, leadPool, { settings });
 		if (!resolved.model && !this.#leadWarned) {
 			this.#leadWarned = true;
 			logger.warn("judgment lead model matched no judge candidate; using the judge role chain", {

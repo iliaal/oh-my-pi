@@ -67,9 +67,9 @@ pub fn release_idle_handles() -> bool {
 	release_idle_handles_older_than(Duration::ZERO).0
 }
 
-/// Releases cached gitoxide repository handles untouched for at least `min_idle`.
-/// Returns `(released_any, next_expiry)` where `next_expiry` is the shortest
-/// remaining wait before another resident handle reaches `min_idle`.
+/// Releases cached gitoxide repository handles untouched for at least
+/// `min_idle`. Returns `(released_any, next_expiry)` where `next_expiry` is the
+/// shortest remaining wait before another resident handle reaches `min_idle`.
 pub fn release_idle_handles_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
 	let now = monotonic_now_ms();
 	let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);
@@ -135,13 +135,10 @@ impl GitRepo {
 			));
 		}
 		{
-			let guard = self
-				.gix
-				.repo
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner);
+			let guard = self.gix.repo.lock().unwrap_or_else(PoisonError::into_inner);
 			if let Some(repo) = guard.as_ref() {
-				self.gix
+				self
+					.gix
 					.last_used_ms
 					.store(monotonic_now_ms(), Ordering::Relaxed);
 				return Ok(repo.to_thread_local());
@@ -149,22 +146,20 @@ impl GitRepo {
 		}
 		let opened = open_discovered(self)?;
 		let (local, discarded) = {
-			let mut guard = self
-				.gix
-				.repo
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner);
+			let mut guard = self.gix.repo.lock().unwrap_or_else(PoisonError::into_inner);
 			// A concurrent open may have won the race; drop the losing handle
 			// outside the lock.
 			if let Some(existing) = guard.as_ref() {
-				self.gix
+				self
+					.gix
 					.last_used_ms
 					.store(monotonic_now_ms(), Ordering::Relaxed);
 				(existing.to_thread_local(), Some(opened))
 			} else {
 				let local = opened.to_thread_local();
 				*guard = Some(opened);
-				self.gix
+				self
+					.gix
 					.last_used_ms
 					.store(monotonic_now_ms(), Ordering::Relaxed);
 				(local, None)

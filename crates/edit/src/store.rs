@@ -532,8 +532,13 @@ impl EditStore {
 	/// provenance non-destructively when the full snapshot was evicted.
 	///
 	/// `None` means no live or retired read exists for `(path, text)`.
-	/// `Some(None)` means a live snapshot exists with no restricted seen-line set.
-	pub fn seen_lines_for_content(&self, path: &Path, text: &str) -> Option<Option<Arc<BTreeSet<u32>>>> {
+	/// `Some(None)` means a live snapshot exists with no restricted seen-line
+	/// set.
+	pub fn seen_lines_for_content(
+		&self,
+		path: &Path,
+		text: &str,
+	) -> Option<Option<Arc<BTreeSet<u32>>>> {
 		let mut state = self.inner.lock();
 		touch(&mut state, path);
 		if let Some(version) = state

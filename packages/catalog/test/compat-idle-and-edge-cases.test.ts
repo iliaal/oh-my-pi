@@ -103,7 +103,7 @@ describe("catalog lazy rules, idle eviction, and KDL edge cases", () => {
 				model: "custom-model",
 				reasoning: false,
 			});
-			expect(runtimeResolved.wire.promptPerturbation).toBe(true);
+			expect(runtimeResolved.catalog.promptPerturbation).toBe(true);
 			expect(authPolicyFor(provider)).toEqual(beforeAuth);
 			expect(providerEntry(provider)).toEqual(beforeProvider);
 			expect(reviewedCollapseTable("cursor")?.families.length).toBe(beforeCollapse?.families.length);

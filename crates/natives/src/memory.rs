@@ -52,9 +52,9 @@ impl Drop for NativeWork {
 
 static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
-/// Monotonic milliseconds since process start (`>= 1` so `0` unambiguously means
-/// "empty / never used"). Used by per-cache idle TTLs on every warm hit without
-/// taking locks or waking the trimmer thread.
+/// Monotonic milliseconds since process start (`>= 1` so `0` unambiguously
+/// means "empty / never used"). Used by per-cache idle TTLs on every warm hit
+/// without taking locks or waking the trimmer thread.
 #[inline]
 pub(crate) fn now_ms() -> u64 {
 	let elapsed = MONOTONIC_EPOCH
@@ -152,7 +152,8 @@ mod allocator {
 	/// tokenization never reloads synchronously; genuine idleness still evicts.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	const HOT_CACHE_IDLE_TTL: Duration = Duration::from_secs(30);
-	/// Idle TTL for pooled wasmtime parser stores (~16 MiB cap each, cheap to recreate).
+	/// Idle TTL for pooled wasmtime parser stores (~16 MiB cap each, cheap to
+	/// recreate).
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	const WASM_PARSER_IDLE_TTL: Duration = Duration::from_secs(15);
 	/// Idle TTL for compiled non-native WASM tree-sitter grammars so ordinary
@@ -214,7 +215,8 @@ mod allocator {
 			self.finish(self.activity.lock());
 		}
 
-		/// Record that an idle-evictable native cache transitioned `None -> Some`.
+		/// Record that an idle-evictable native cache transitioned `None ->
+		/// Some`.
 		fn cache_loaded(&self) {
 			let mut activity = self.activity.lock();
 			activity.cache_loaded = true;
@@ -348,17 +350,14 @@ mod allocator {
 	fn sweep_caches() -> (bool, Option<Duration>) {
 		let (syntax_rel, syntax_next) =
 			crate::highlight::release_idle_syntax_set_older_than(HOT_CACHE_IDLE_TTL);
-		let (utok_rel, utok_next) =
-			crate::utok::release_idle_tables_older_than(HOT_CACHE_IDLE_TTL);
+		let (utok_rel, utok_next) = crate::utok::release_idle_tables_older_than(HOT_CACHE_IDLE_TTL);
 		let (git_rel, git_next) = omp_vcs::release_idle_git_handles_older_than(HOT_CACHE_IDLE_TTL);
 		let (wasm_rel, wasm_next) = omp_ast::language::grammar::release_idle_wasm_parsers_with_ttl(
 			WASM_PARSER_IDLE_TTL,
 			WASM_GRAMMAR_IDLE_TTL,
 		);
-		let next = merge_expiry(
-			merge_expiry(syntax_next, utok_next),
-			merge_expiry(git_next, wasm_next),
-		);
+		let next =
+			merge_expiry(merge_expiry(syntax_next, utok_next), merge_expiry(git_next, wasm_next));
 		(syntax_rel || utok_rel || git_rel || wasm_rel, next)
 	}
 
