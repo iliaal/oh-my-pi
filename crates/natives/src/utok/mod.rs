@@ -199,6 +199,10 @@ mod eviction_tests {
 			"hello world foo bar baz",
 			"SELECTING!",
 			"   hello world",
+			" I're",
+			" I's",
+			" I't",
+			"\n  \n",
 			"foo're bar've baz'll",
 			"😀😁😂😃😄😅😆😇😈😉😊😋😌😍😎😏",
 			"人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心。",
@@ -209,6 +213,7 @@ mod eviction_tests {
 		for enc in [
 			Encoding::Jev,
 			Encoding::O200kBase,
+			Encoding::KimiK2,
 			Encoding::Qwen3,
 			Encoding::DeepSeekV3,
 			Encoding::ClaudeV3,

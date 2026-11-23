@@ -344,13 +344,31 @@ impl EditStore {
 				.get(path)
 				.map_or(&[][..], |history| history.versions.as_slice());
 			match parent {
-				Some(before) => (
-					None,
-					versions
+				Some(before) => {
+					if let Some(version) = versions
 						.iter()
 						.find(|version| &*version.snapshot.text == before)
-						.and_then(|version| version.snapshot.seen_lines.clone()),
-				),
+					{
+						(None, version.snapshot.seen_lines.clone())
+					} else {
+						let text_hash = xxh64(before.as_bytes(), 0);
+						let Some(retired) = state
+							.retired
+							.iter()
+							.find(|retired| retired.path == path && retired.text_hash == text_hash)
+						else {
+							// Never treat an absent/evicted parent snapshot as
+							// unrestricted.
+							return Vec::new();
+						};
+						let seen: BTreeSet<u32> = retired
+							.seen
+							.iter()
+							.flat_map(|&(start, end)| start..=end)
+							.collect();
+						(None, Some(Arc::new(seen)))
+					}
+				},
 				None => match versions.first() {
 					Some(version) => {
 						(Some(version.snapshot.text.clone()), version.snapshot.seen_lines.clone())
@@ -408,13 +426,19 @@ impl EditStore {
 
 	/// Union displayed lines into the matching live snapshot or, if that version
 	/// was evicted to retired provenance, into its retired line ranges.
-	pub fn record_seen_lines_for_content(&self, path: &Path, hash: &str, text: &str, lines: &[u32]) {
+	pub fn record_seen_lines_for_content(
+		&self,
+		path: &Path,
+		_hash: &str,
+		text: &str,
+		lines: &[u32],
+	) {
 		let mut state = self.inner.lock();
 		touch(&mut state, path);
 		if let Some(version) = state
 			.histories
 			.get_mut(path)
-			.and_then(|h| h.versions.iter_mut().find(|v| v.snapshot.hash == hash))
+			.and_then(|h| h.versions.iter_mut().find(|v| &*v.snapshot.text == text))
 		{
 			let previous_bytes = version.retained_bytes();
 			merge_seen(version, Some(lines));
@@ -440,12 +464,19 @@ impl EditStore {
 		}
 		merged.extend(lines.iter().copied());
 		let ranges = compress_seen_ranges(&merged);
-		let old_len = state.retired[index].seen.len();
 		if ranges.len() > MAX_RETIRED_RANGES {
 			return;
 		}
-		state.retired[index].seen = ranges;
-		state.retired_ranges = state.retired_ranges - old_len + state.retired[index].seen.len();
+		let mut retired = state
+			.retired
+			.remove(index)
+			.expect("index came from position");
+		let old_len = retired.seen.len();
+		retired.seen = ranges;
+		state.retired_ranges = state.retired_ranges - old_len + retired.seen.len();
+		// Rotate updated entry to the back so FIFO trimming does not immediately
+		// evict the provenance that was just refreshed.
+		state.retired.push_back(retired);
 		while state.retired_ranges > MAX_RETIRED_RANGES {
 			let Some(oldest) = state.retired.pop_front() else {
 				break;

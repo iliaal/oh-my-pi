@@ -865,4 +865,46 @@ async fn seen_line_guard_and_unrelated_insertion_survive_intervening_files() {
 		workspace.read("remap.txt").as_deref(),
 		Some("header1\nheader2\nalpha\nBETA\ngamma\ndelta\nepsilon\n")
 	);
+
+	// Editing a seen line after >256 intervening files retire the original
+	// snapshot must still preserve the seen-line restriction on unread lines.
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	workspace.write("carry.txt", TARGET_TEXT);
+	let tag = workspace.snapshot("carry.txt", TARGET_TEXT, Some(&[1, 2]));
+	for i in 0..260 {
+		let other = format!("carry_other_{i}.txt");
+		let body = format!("file {i}\n");
+		workspace.write(&other, &body);
+		let _ = workspace.snapshot(&other, &body, Some(&[1]));
+	}
+	workspace
+		.apply_json(
+			&json!({
+				"input": format!("[carry.txt#{tag}]\nPUT 2:\n+BETA\n")
+			}),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect("edit to seen line 2 must succeed after retirement");
+	let edited_text = workspace.read("carry.txt").expect("edited file exists");
+	let edited_tag = omp_edit::store::file_hash(&edited_text);
+	let unread_err = workspace
+		.apply_json(
+			&json!({
+				"input": format!("[carry.txt#{edited_tag}]\nPUT 5:\n+EPSILON\n")
+			}),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("unread line 5 must stay guarded after editing a retired snapshot")
+		.to_string();
+	assert!(
+		unread_err.contains("unseen")
+			|| unread_err.contains("never displayed")
+			|| unread_err.contains("was not shown")
+			|| unread_err.contains("line 5"),
+		"unexpected error: {unread_err}"
+	);
+	assert_eq!(workspace.read("carry.txt").as_deref(), Some(edited_text.as_str()));
 }

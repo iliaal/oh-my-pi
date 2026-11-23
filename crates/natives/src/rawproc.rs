@@ -209,7 +209,7 @@ pub fn reap_child(env: &Env, pid: i32) -> Result<PromiseRaw<'_, RawExit>> {
 		let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 		std::thread::Builder::new()
 			.name("pi-reap".into())
-			.stack_size(128 * 1024)
+			.stack_size(256 * 1024)
 			.spawn(move || {
 				let _ = done_tx.send(wait_child(pid));
 			})

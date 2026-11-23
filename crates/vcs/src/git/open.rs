@@ -68,8 +68,10 @@ pub fn release_idle_handles() -> bool {
 }
 
 /// Releases cached gitoxide repository handles untouched for at least
-/// `min_idle`. Returns `(released_any, next_expiry)` where `next_expiry` is the
-/// shortest remaining wait before another resident handle reaches `min_idle`.
+/// `min_idle`.
+///
+/// Returns `(released_any, next_expiry)` where `next_expiry` is the shortest
+/// remaining wait before another resident handle reaches `min_idle`.
 pub fn release_idle_handles_older_than(min_idle: Duration) -> (bool, Option<Duration>) {
 	let now = monotonic_now_ms();
 	let min_idle_ms = u64::try_from(min_idle.as_millis()).unwrap_or(u64::MAX);

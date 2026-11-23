@@ -27,6 +27,7 @@ pub struct ParseStatus {
 /// Check syntax through the shared parse cache without constructing a summary.
 #[napi]
 pub fn parse_code_status(options: ParseStatusOptions) -> Result<ParseStatus> {
+	crate::memory::cache_loaded();
 	let language = omp_ast::summary::parse_code_status(
 		&options.code,
 		options.lang.as_deref(),
@@ -128,6 +129,7 @@ fn summarize(options: SummaryOptions) -> Result<SummaryResult> {
 /// the JS thread for the whole call.
 #[napi]
 pub fn summarize_code(options: SummaryOptions) -> Result<SummaryResult> {
+	crate::memory::cache_loaded();
 	summarize(options)
 }
 

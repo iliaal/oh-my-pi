@@ -13,6 +13,10 @@ rust_library(
     crate_features = ["std"],
     crate_name = "jaq_json",
     edition = "2021",
+    rustc_flags = select({
+        "//bazel:opt": ["-Copt-level=s"],
+        "//conditions:default": [],
+    }),
     tags = [
         "noclippy",
         "norustfmt",

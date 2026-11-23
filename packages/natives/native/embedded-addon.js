@@ -8,6 +8,7 @@
  * @property {EmbeddedAddonVariant} variant
  * @property {string} filename
  * @property {number} size Decompressed `.node` size in bytes.
+ * @property {string} [sha256] SHA-256 hex digest of the decompressed `.node` bytes.
  * @property {string} zstdPath Embedded zstd frame holding the addon bytes.
  */
 

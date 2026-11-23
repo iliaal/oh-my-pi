@@ -20,6 +20,10 @@ rust_library(
     ],
     crate_name = "jaq_std",
     edition = "2021",
+    rustc_flags = select({
+        "//bazel:opt": ["-Copt-level=s"],
+        "//conditions:default": [],
+    }),
     tags = [
         "noclippy",
         "norustfmt",

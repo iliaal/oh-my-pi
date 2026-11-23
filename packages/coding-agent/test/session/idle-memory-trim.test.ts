@@ -201,6 +201,20 @@ describe("IdleMemoryTrimmer", () => {
 			} finally {
 				getAllSpy.mockRestore();
 			}
+
+			// A distinct ModelRegistry at the same snapshotVersion must never collide
+			// with the cached advertisement or approval decision of the first registry.
+			const otherAuth = await AuthStorage.create(":memory:");
+			try {
+				const otherRegistry = new ModelRegistry(otherAuth, undefined, { ignoreLocalModelConfig: true });
+				expect(otherRegistry.snapshotVersion).toBe(registry.snapshotVersion);
+				expect(getPerCallModelAdvertisement(settings, model, otherRegistry).roles).toEqual([]);
+				expect(() => assertPerCallModelApproved(model, grants, otherRegistry)).toThrow(
+					/not an available chat model/,
+				);
+			} finally {
+				otherAuth.close();
+			}
 		} finally {
 			authStorage.close();
 		}

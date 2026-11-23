@@ -1680,7 +1680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			releaseUserHold?.();
 			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
-				if (!this.agent.paused) this.#acquireIdleMemoryTrimLease();
+				if (!this.#isDisposed && !this.agent.isPaused) this.#acquireIdleMemoryTrimLease();
 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
 				else this.#resumeComputerTurn();
 			}

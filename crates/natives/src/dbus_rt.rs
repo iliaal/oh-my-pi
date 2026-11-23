@@ -11,10 +11,11 @@
 
 use std::{future::Future, sync::LazyLock, time::Duration};
 
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
 
 const DBUS_MAX_BLOCKING_THREADS: usize = 2;
 const DBUS_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(5);
+const DBUS_SYNC_STACK_BYTES: usize = 512 * 1024;
 
 static DBUS_RUNTIME: LazyLock<Result<Runtime, String>> = LazyLock::new(|| {
 	Builder::new_multi_thread()
@@ -33,8 +34,30 @@ pub(crate) fn runtime() -> Result<&'static Runtime, &'static str> {
 }
 
 /// Drive a D-Bus future to completion on the shared single-worker runtime.
-pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output, &'static str> {
-	runtime().map(|rt| rt.block_on(future))
+///
+/// Safe to invoke from non-Tokio threads as well as inside an active Tokio
+/// runtime (uses `block_in_place` on multi-thread runtimes and a bounded
+/// scoped helper thread on current-thread runtimes to avoid nesting panics).
+pub(crate) fn block_on<F>(future: F) -> Result<F::Output, &'static str>
+where
+	F: Future + Send,
+	F::Output: Send,
+{
+	let rt = runtime()?;
+	match Handle::try_current() {
+		Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+			Ok(tokio::task::block_in_place(|| rt.block_on(future)))
+		},
+		Ok(_) => std::thread::scope(|scope| {
+			let join = std::thread::Builder::new()
+				.name("pi-dbus-sync".into())
+				.stack_size(DBUS_SYNC_STACK_BYTES)
+				.spawn_scoped(scope, move || rt.block_on(future))
+				.map_err(|_| "failed to spawn D-Bus helper thread")?;
+			join.join().map_err(|_| "D-Bus helper thread panicked")
+		}),
+		Err(_) => Ok(rt.block_on(future)),
+	}
 }
 
 #[cfg(test)]
@@ -47,5 +70,18 @@ mod tests {
 		assert_eq!(rt.metrics().num_workers(), 1);
 		let value = block_on(async { 42u32 }).expect("block_on should execute future");
 		assert_eq!(value, 42);
+	}
+
+	#[test]
+	fn dbus_block_on_succeeds_inside_tokio_runtimes() {
+		let mt = Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		assert_eq!(mt.block_on(async { block_on(async { 7u32 }) }), Ok(7));
+
+		let ct = Builder::new_current_thread().enable_all().build().unwrap();
+		assert_eq!(ct.block_on(async { block_on(async { 9u32 }) }), Ok(9));
 	}
 }

@@ -1185,10 +1185,9 @@ export class ToolExecutionComponent extends Container {
 	/**
 	 * Whether this block is ready to retire as immutable history. Partial
 	 * results, including detached background tasks, remain active and mutable
-	 * until they settle.
+	 * until they settle. Hidden blocks render no rows and cannot gate history.
 	 */
 	isTranscriptBlockFinalized(): boolean {
-		// Hidden blocks render no rows and cannot gate history.
 		if (!this.#toolActivityVisible) return true;
 		if (this.#sealed) return true;
 		if (this.#result === undefined) return false;

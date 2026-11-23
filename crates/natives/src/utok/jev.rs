@@ -197,17 +197,10 @@ pub fn truncate_u16(units: &[u16], max_tokens: u32) -> usize {
 		found
 	});
 
-	let Some((range_start, range_end, best)) = overflow else {
+	let Some((_range_start, range_end, best)) = overflow else {
 		return units.len();
 	};
 	let candidate = bpe::extend_whitespace_fusion(Encoding::Jev, units, best, range_end, max_tokens);
-	if range_start == 0 {
-		debug_assert!(
-			content_token_count(&units[..candidate]) <= max_tokens,
-			"single-piece Jev truncation exceeded budget"
-		);
-		return candidate;
-	}
 	if content_token_count(&units[..candidate]) <= max_tokens {
 		return candidate;
 	}

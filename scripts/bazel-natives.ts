@@ -44,11 +44,20 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { REQUIRED_NATIVE_EXPORTS } from "../packages/natives/native/required-exports.js";
 import { detectHostAvx2Support, detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, nativesPackageVersion, stampNativeVersion } from "./stamp-native-version";
 
 const repoRoot = path.join(import.meta.dir, "..");
+
+/** Read the current generated required-exports manifest from disk so local builds probe fresh exports. */
+async function readCurrentRequiredNativeExports(): Promise<readonly string[]> {
+	const text = await Bun.file(path.join(repoRoot, "packages/natives/native/required-exports.js")).text();
+	const match = /Object\.freeze\((\[[\s\S]*?\])\)/.exec(text);
+	if (!match) {
+		throw new Error("Could not parse REQUIRED_NATIVE_EXPORTS from packages/natives/native/required-exports.js");
+	}
+	return Bun.JSON5.parse(match[1]) as string[];
+}
 
 /** //:natives-<name> → canonical addon filename (mirrors _ADDONS in BUILD.bazel). */
 export const ADDON_OUTPUTS: Record<string, string> = {
@@ -493,7 +502,7 @@ async function buildLocalHostAddon(host: HostInfo, destDir: string): Promise<voi
 		path.join(destDir, filename),
 		undefined,
 		await nativesPackageVersion(),
-		REQUIRED_NATIVE_EXPORTS,
+		await readCurrentRequiredNativeExports(),
 	);
 }
 
@@ -622,7 +631,7 @@ async function main(): Promise<void> {
 				destPath,
 				undefined,
 				stamped ? version : undefined,
-				options.source ? undefined : REQUIRED_NATIVE_EXPORTS,
+				options.source ? undefined : await readCurrentRequiredNativeExports(),
 			);
 		}
 	}

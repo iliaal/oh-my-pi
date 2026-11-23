@@ -474,10 +474,26 @@ impl PtySession {
 			let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 			let spawn_res = std::thread::Builder::new()
 				.name("pi-pty-ctrl".into())
-				.stack_size(256 * 1024)
+				.stack_size(512 * 1024)
 				.spawn(move || {
 					let _guard = rt_handle.enter();
-					let _ = done_tx.send(run(control_tx, control_rx, ct));
+					let result = crate::crash_handler::blocking_task_panic_scope(|| {
+						std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+							run(control_tx, control_rx, ct)
+						}))
+					});
+					let mapped = match result {
+						Ok(res) => res,
+						Err(payload) => {
+							let msg = payload
+								.downcast_ref::<&str>()
+								.copied()
+								.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+								.unwrap_or("unknown panic");
+							Err(Error::from_reason(format!("PTY control thread panicked: {msg}")))
+						},
+					};
+					let _ = done_tx.send(mapped);
 				});
 			let run_result = match spawn_res {
 				Ok(_) => done_rx

@@ -179,6 +179,7 @@ function resolveGrantPattern(
 interface ApprovalCacheKey {
 	authority: Settings;
 	revision: number;
+	registry?: WeakRef<ApprovalRegistry>;
 	snapshotVersion?: number;
 	catalog?: WeakRef<Model<Api>[]>;
 }
@@ -192,7 +193,11 @@ function isCurrent(cached: ApprovalCacheKey | undefined, settings: Settings, reg
 		return false;
 	}
 	if (cached.snapshotVersion !== undefined) {
-		return registry?.snapshotVersion === cached.snapshotVersion;
+		return (
+			cached.registry !== undefined &&
+			cached.registry.deref() === registry &&
+			registry?.snapshotVersion === cached.snapshotVersion
+		);
 	}
 	if (cached.catalog === undefined) return true;
 	const catalog = cached.catalog.deref();
@@ -246,6 +251,7 @@ function advertisedGrants(
 	return {
 		authority,
 		revision: settings.revision,
+		registry: models && registry?.snapshotVersion !== undefined ? new WeakRef(registry) : undefined,
 		snapshotVersion: models ? registry?.snapshotVersion : undefined,
 		catalog: models && registry?.snapshotVersion === undefined ? new WeakRef(models.catalog) : undefined,
 		roles,
@@ -343,6 +349,7 @@ export function assertPerCallModelApproved(
 		cache = {
 			authority: grants.settings.grantAuthority(),
 			revision: grants.settings.revision,
+			registry: snapshotVersion !== undefined ? new WeakRef(registry) : undefined,
 			snapshotVersion,
 			catalog: catalog ? new WeakRef(catalog) : undefined,
 			decisions: new Map(),

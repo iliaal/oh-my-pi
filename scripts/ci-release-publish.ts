@@ -328,6 +328,8 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/desktop-adapter.d.ts",
 		"native/version-sentinel.js",
 		"native/version-sentinel.d.ts",
+		"native/required-exports.js",
+		"native/required-exports.d.ts",
 		"native/loader-state.js",
 		"native/loader-state.d.ts",
 		"native/path.js",

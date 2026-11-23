@@ -754,13 +754,6 @@ pub(crate) fn truncate_piecewise(
 	});
 
 	let candidate = extend_whitespace_fusion(enc, units, candidate, range.end, max_tokens);
-	if range.start == 0 {
-		debug_assert!(
-			enc.count(&units[..candidate]) <= max_tokens,
-			"single-piece truncation exceeded budget"
-		);
-		return candidate;
-	}
 	if enc.count(&units[..candidate]) <= max_tokens {
 		return candidate;
 	}

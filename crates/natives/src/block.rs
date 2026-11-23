@@ -38,6 +38,7 @@ impl From<omp_ast::block::BlockRange> for BlockRange {
 /// or the resolved subtree contains a syntax error.
 #[napi]
 pub fn block_range_at(options: BlockRangeOptions) -> Result<Option<BlockRange>> {
+	crate::memory::cache_loaded();
 	omp_ast::block::block_range_at(omp_ast::block::BlockRangeOptions {
 		code: options.code,
 		lang: options.lang,
@@ -73,6 +74,7 @@ impl From<omp_ast::block::NodeSpan> for NodeSpan {
 /// out of range / blank, or the source fails to parse entirely.
 #[napi]
 pub fn node_chain_at(options: BlockRangeOptions) -> Result<Option<Vec<NodeSpan>>> {
+	crate::memory::cache_loaded();
 	omp_ast::block::node_chain_at(omp_ast::block::BlockRangeOptions {
 		code: options.code,
 		lang: options.lang,
@@ -141,6 +143,7 @@ pub struct EnclosingBoundaryOptions {
 /// a sorted, unique list of 1-indexed boundary lines otherwise.
 #[napi]
 pub fn enclosing_block_boundaries(options: EnclosingBoundaryOptions) -> Result<Option<Vec<u32>>> {
+	crate::memory::cache_loaded();
 	omp_ast::block::enclosing_block_boundaries(omp_ast::block::EnclosingBoundaryOptions {
 		code:   options.code,
 		lang:   options.lang,

@@ -76,7 +76,9 @@ describe("native exports missing from a stale addon", () => {
 		expect(loaded?.path.endsWith(".node")).toBe(true);
 		// Whatever the tree's build state, the flag the stubs branch on must be
 		// the one the reported release implies.
-		expect(loaded?.stale).toBe(loaded?.version !== loaded?.packageVersion);
+		expect(loaded?.stale).toBe(
+			loaded?.version !== loaded?.packageVersion || (loaded?.missingExports?.length ?? 0) > 0,
+		);
 	});
 
 	// A bare `undefined` class export reaches `new RunTrace(cmd)` in
