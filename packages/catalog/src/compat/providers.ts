@@ -5,7 +5,7 @@
  * per-provider model-manager factories; the generator bundles seed rows per
  * each entry's `bundle` policy.
  */
-import rules from "./rules.json";
+import { getCompiledRules } from "./rules-loader";
 import type { Api, ModelSpec } from "../types";
 import type { CompiledProvider } from "./types";
 
@@ -13,12 +13,12 @@ const EMPTY: readonly ModelSpec<Api>[] = [];
 
 /** Every catalog provider entry keyed by id (sorted). */
 export function providerEntries(): Readonly<Record<string, CompiledProvider>> {
-	return rules.providers;
+	return getCompiledRules().providers;
 }
 
 /** One provider's catalog entry, or `undefined` for ids without one. */
 export function providerEntry(provider: string): CompiledProvider | undefined {
-	return rules.providers[provider];
+	return getCompiledRules().providers[provider];
 }
 
 /**
@@ -28,5 +28,5 @@ export function providerEntry(provider: string): CompiledProvider | undefined {
 export function seedModels<TApi extends Api = Api>(provider: string): readonly ModelSpec<TApi>[] {
 	// Compile-time validated JSON; the only untyped edge is `thinking`/`compat`
 	// arriving as resolved-key records rather than the spec interfaces.
-	return (rules.providers[provider]?.seed?.models ?? EMPTY) as unknown as readonly ModelSpec<TApi>[];
+	return (getCompiledRules().providers[provider]?.seed?.models ?? EMPTY) as unknown as readonly ModelSpec<TApi>[];
 }

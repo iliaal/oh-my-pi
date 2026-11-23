@@ -12,7 +12,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { Effort } from "../effort";
 import { globMatch } from "./cascade";
 import { formatRevision, parseRevisionPrefix } from "./revision";
-import rules from "./rules.json";
+import { getCompiledRules } from "./rules-loader";
 import type { CompiledClass, CompiledIdentityOverride, CompiledMatcher, ModelIdentity } from "./types";
 
 /** Two classes, families, or reviewed override patterns tie for one model id. */
@@ -164,7 +164,7 @@ function classifyRanks(model: string, lenient: boolean): ClassRanks {
 	const bare = bareOf(lower);
 	let winner: { rank: readonly [number, number]; cls: CompiledClass } | undefined;
 	let tied: readonly [string, string] | undefined;
-	for (const cls of rules.taxonomy.classes) {
+	for (const cls of getCompiledRules().taxonomy.classes) {
 		for (const matcher of cls.matchers) {
 			if (!matcherMatches(matcher, lower, bare)) continue;
 			const rank = [MATCHER_RANK[matcher.kind], matcher.token.length] as const;
@@ -190,7 +190,7 @@ function classifyRanks(model: string, lenient: boolean): ClassRanks {
 }
 
 function ranksInClass(classId: string, model: string, lenient: boolean): Omit<ClassRanks, "class"> {
-	const cls = rules.taxonomy.classes.find(candidate => candidate.id === classId);
+	const cls = getCompiledRules().taxonomy.classes.find(candidate => candidate.id === classId);
 	if (!cls) return {};
 	const lower = model.trim().toLowerCase();
 	const bare = bareOf(lower);
@@ -227,7 +227,7 @@ function getOverrideIndexes(): OverrideIndexes {
 	if (overrideIndexes !== undefined) return overrideIndexes;
 	const exact = new Map<string, OverrideBucket>();
 	const patterns: IndexedPatternOverride[] = [];
-	const classes: readonly CompiledClass[] = rules.taxonomy.classes;
+	const classes: readonly CompiledClass[] = getCompiledRules().taxonomy.classes;
 	for (const cls of classes) {
 		for (const override of cls.overrides) {
 			if (override.model === undefined) {
@@ -336,7 +336,7 @@ export interface CollapsedVariant {
  * collapse an effort suffix wedged before the lane token.
  */
 export function collapseVariantId(provider: string, model: string): CollapsedVariant {
-	const { collapse } = rules.taxonomy;
+	const { collapse } = getCompiledRules().taxonomy;
 	const lower = model.toLowerCase();
 	for (const family of collapse.effortFamilies) {
 		if (family.provider === provider.toLowerCase() && family.aliases.includes(lower)) {
@@ -394,7 +394,7 @@ export function collapseVariantId(provider: string, model: string): CollapsedVar
  */
 export function stripThinkingVariantSuffix(model: string): string | undefined {
 	const lower = model.toLowerCase();
-	for (const token of rules.taxonomy.collapse.pairTokens) {
+	for (const token of getCompiledRules().taxonomy.collapse.pairTokens) {
 		const needle = `-${token}`;
 		let searchFrom = 0;
 		while (searchFrom < lower.length) {
@@ -491,7 +491,7 @@ function classifyModelUncached(provider: string, modelId: string, opts?: Classif
  * wire identifier, returning the base id it shares a transport with.
  */
 export function billingVariantPlain(wireModel: string): string | undefined {
-	for (const suffix of rules.taxonomy.discovery.billingVariantSuffixes) {
+	for (const suffix of getCompiledRules().taxonomy.discovery.billingVariantSuffixes) {
 		const split = wireModel.length - suffix.length;
 		if (split <= 0) continue;
 		if (wireModel.slice(split).toLowerCase() === suffix) return wireModel.slice(0, split);
@@ -505,7 +505,7 @@ export function billingVariantPlain(wireModel: string): string | undefined {
  */
 export function routingVariantPlain(provider: string, wireModel: string): string | undefined {
 	const lowerProvider = provider.toLowerCase();
-	for (const rule of rules.taxonomy.collapse.routingVariants) {
+	for (const rule of getCompiledRules().taxonomy.collapse.routingVariants) {
 		if (!rule.providers.includes(lowerProvider)) continue;
 		const split = wireModel.length - rule.suffix.length;
 		if (split <= 0) continue;
@@ -517,42 +517,44 @@ export function routingVariantPlain(provider: string, wireModel: string): string
 /** Whether any routing-variant suffix is declared for `provider`. */
 export function hasRoutingVariants(provider: string): boolean {
 	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.routingVariants.some(rule => rule.providers.includes(lower));
+	return getCompiledRules().taxonomy.collapse.routingVariants.some(rule => rule.providers.includes(lower));
 }
 
 /** Whether `provider`'s discovery recovers canonical intrinsic parameters. */
 export function recoversCanonicalParams(provider: string): boolean {
 	const lower = provider.toLowerCase();
-	return rules.taxonomy.discovery.canonicalRecovery.includes(lower);
+	return getCompiledRules().taxonomy.discovery.canonicalRecovery.includes(lower);
 }
 
 /** The full responses-route hint group containing `provider`, when declared. */
 export function responsesHintGroup(provider: string): readonly string[] | undefined {
 	const lower = provider.toLowerCase();
-	return rules.taxonomy.discovery.responsesHintGroups.find(group => group.includes(lower));
+	return getCompiledRules().taxonomy.discovery.responsesHintGroups.find(group => group.includes(lower));
 }
 
 /** Exact model ids authored onto a provider's responses route. */
 export function responsesRouteModels(provider: string): readonly string[] | undefined {
-	return rules.taxonomy.discovery.responsesRouteModels[provider.toLowerCase()];
+	return getCompiledRules().taxonomy.discovery.responsesRouteModels[provider.toLowerCase()];
 }
 
 /** Whether `provider` declares dynamic effort-sibling families. */
 export function supportsDynamicEffortSiblings(provider: string): boolean {
 	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.effortFamilies.some(family => family.provider === lower && family.logical.length > 0);
+	return getCompiledRules().taxonomy.collapse.effortFamilies.some(
+		family => family.provider === lower && family.logical.length > 0,
+	);
 }
 
 /** The reviewed effort-family seeds declared for `provider`. */
 export function effortFamiliesFor(provider: string): readonly { logical: string; aliases: readonly string[] }[] {
 	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.effortFamilies.filter(family => family.provider === lower);
+	return getCompiledRules().taxonomy.collapse.effortFamilies.filter(family => family.provider === lower);
 }
 
 /** The standard-lane id when `model` ends in a declared effort lane for `provider`. */
 export function stripEffortLane(provider: string, model: string): string {
 	const lowerProvider = provider.toLowerCase();
-	for (const lane of rules.taxonomy.collapse.lanes) {
+	for (const lane of getCompiledRules().taxonomy.collapse.lanes) {
 		if (!lane.providers.includes(lowerProvider)) continue;
 		const split = model.length - lane.suffix.length;
 		if (split < 0) continue;
@@ -563,10 +565,16 @@ export function stripEffortLane(provider: string, model: string): string {
 
 /** The declared collapse suffix vocabulary (read-only view for collapse logic). */
 export function collapseVocabulary() {
-	return rules.taxonomy.collapse;
+	return getCompiledRules().taxonomy.collapse;
 }
 
 /** The declared discovery vocabulary (read-only view). */
 export function discoveryVocabulary() {
-	return rules.taxonomy.discovery;
+	return getCompiledRules().taxonomy.discovery;
+}
+
+/** Release derived taxonomy indexes and classification memos while idle. */
+export function clearTaxonomyIdleCaches(): void {
+	overrideIndexes = undefined;
+	classifyMemo.clear();
 }

@@ -93,10 +93,10 @@ export async function embeddedAddonFiles({
 		({ filename }, index) =>
 			`import zstdPath${index} from ${JSON.stringify(`./${filename}.zst`)} with { type: "file" };`,
 	);
-	const files = available.map(
-		({ variant, filename, bytes }, index) =>
-			`{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, zstdPath: zstdPath${index} }`,
-	);
+	const files = available.map(({ variant, filename, bytes }, index) => {
+		const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+		return `{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, sha256: ${JSON.stringify(sha256)}, zstdPath: zstdPath${index} }`;
+	});
 	const manifest = `${imports.join("\n")}
 
 export const embeddedAddon = {

@@ -17,7 +17,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { compileRuleDirectives } from "./axes";
 import { parseRevision, type Revision, type RevisionTerm, revisionSatisfies } from "./revision";
-import rules from "./rules.json";
+import { getCompiledRules } from "./rules-loader";
 import type { CompiledCascade, CompiledRule, CompiledSelector, ResolvedAxes, ResolveTarget } from "./types";
 
 /**
@@ -202,8 +202,15 @@ function buildRuleIndex(bundled: readonly CompiledRule[], runtime: readonly Comp
 }
 
 function getRuleIndex(): RuleIndex {
-	ruleIndex ??= buildRuleIndex(rules.cascade.rules, [...runtimeRules.values()]);
+	ruleIndex ??= buildRuleIndex(getCompiledRules().cascade.rules, [...runtimeRules.values()]);
 	return ruleIndex;
+}
+
+/** Release derived cascade rule indexes, resolution memos, and glob caches while idle. */
+export function clearCascadeIdleCaches(): void {
+	ruleIndex = undefined;
+	resolveCache.clear();
+	globSegmentsCache.clear();
 }
 
 /** Rules bucketed under the target's class and provider, merged back into rule order. */

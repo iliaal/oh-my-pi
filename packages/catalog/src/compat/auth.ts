@@ -3,30 +3,48 @@
  * provider display metadata, env-var fallbacks and the declarative login /
  * refresh flow that `@oh-my-pi/pi-ai`'s registry engines interpret.
  */
-import rules from "./rules.json";
+import { getCompiledRules } from "./rules-loader";
 import type { CompiledAuthProvider } from "./types";
 
-const providers = rules.auth.providers as readonly CompiledAuthProvider[];
-const byId: Record<string, CompiledAuthProvider> = Object.fromEntries(providers.map(p => [p.id, p]));
+interface AuthState {
+	providers: readonly CompiledAuthProvider[];
+	byId: Record<string, CompiledAuthProvider>;
+}
+
+let authState: AuthState | undefined;
+
+function getAuthState(): AuthState {
+	if (authState === undefined) {
+		const providers = getCompiledRules().auth.providers as readonly CompiledAuthProvider[];
+		const byId: Record<string, CompiledAuthProvider> = Object.fromEntries(providers.map(p => [p.id, p]));
+		authState = { providers, byId };
+	}
+	return authState;
+}
+
+/** Release cached auth-provider index while idle. */
+export function clearAuthIdleCaches(): void {
+	authState = undefined;
+}
 
 /** Every compiled auth provider in `/login` display order. */
 export function authProviders(): readonly CompiledAuthProvider[] {
-	return providers;
+	return getAuthState().providers;
 }
 
 /** The compiled auth policy for one provider id, if declared. */
 export function authPolicyFor(provider: string): CompiledAuthProvider | undefined {
-	return byId[provider];
+	return getAuthState().byId[provider];
 }
 
 /** Why `provider` is turned off (`disabled "<reason>"`): it offers no login and no credential reaches it. */
 export function providerDisabledReason(provider: string): string | undefined {
-	return byId[provider]?.disabled;
+	return getAuthState().byId[provider]?.disabled;
 }
 
 /** The account risk a new login must accept first (`login-warning "<text>"`), if declared. */
 export function providerLoginWarning(provider: string): string | undefined {
-	return byId[provider]?.loginWarning;
+	return getAuthState().byId[provider]?.loginWarning;
 }
 
 /** Every hook name referenced anywhere in the auth stratum, for registry completeness checks. */
@@ -36,7 +54,7 @@ export function authHookNames(): Record<string, string[]> {
 		if (!name) return;
 		(names[kind] ??= []).push(name);
 	};
-	for (const p of providers) {
+	for (const p of getAuthState().providers) {
 		if (p.env && "hook" in p.env) add("env", p.env.hook);
 		const login = p.login;
 		if (login?.kind === "custom") add("login", login.hook);

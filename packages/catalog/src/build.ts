@@ -7,8 +7,8 @@
  * compat per request.
  */
 
-import RULES from "./compat/rules.json" with { type: "json" };
 import { resolveDiscoveryApi, resolveModelPolicy } from "./compat/resolve";
+import { getCompiledRules } from "./compat/rules-loader";
 import type { ModelIdentity } from "./compat/types";
 import { resolveModelTokenizer } from "./model-tokenizer";
 import {
@@ -494,7 +494,7 @@ function collectRuleCardInstants(value: unknown, out: number[]): void {
 export function nextBuildPriceChange(cost: ModelCost, now: number): number {
 	if (ruleCardInstants === undefined) {
 		const instants: number[] = [];
-		collectRuleCardInstants(RULES, instants);
+		collectRuleCardInstants(getCompiledRules(), instants);
 		ruleCardInstants = instants.sort((a, b) => a - b);
 	}
 	let next = Number.POSITIVE_INFINITY;

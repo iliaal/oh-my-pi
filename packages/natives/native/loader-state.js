@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
+import { REQUIRED_NATIVE_EXPORTS } from "./required-exports.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
 
 /**
@@ -453,11 +454,58 @@ function isSafeEmbeddedAddonFilename(filename) {
 	return filename.length > 0 && path.basename(filename) === filename && !filename.includes("/") && !filename.includes("\\");
 }
 
+function sha256Hex(bytes) {
+	if (typeof Bun !== "undefined" && typeof Bun.CryptoHasher === "function") {
+		return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+	}
+	const crypto = createRequire(import.meta.url)("node:crypto");
+	return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+function embeddedAddonMetaPath(targetPath) {
+	return `${targetPath}.sha256`;
+}
+
+function formatEmbeddedAddonMeta(sha256, stat) {
+	return `${sha256} ${stat.size} ${stat.ino} ${Math.trunc(stat.mtimeMs)}`;
+}
+
+function writeEmbeddedAddonMeta(targetPath, sha256) {
+	try {
+		const stat = fs.statSync(targetPath);
+		const metaPath = embeddedAddonMetaPath(targetPath);
+		const tempPath = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+		try {
+			fs.writeFileSync(tempPath, formatEmbeddedAddonMeta(sha256, stat), "utf8");
+			fs.renameSync(tempPath, metaPath);
+		} catch {
+			try {
+				fs.unlinkSync(tempPath);
+			} catch {
+				// Best-effort cleanup only.
+			}
+		}
+	} catch {
+		// Sidecar is an optimization only; content hash remains authoritative.
+	}
+}
+
 function isEmbeddedAddonFileCurrent(targetPath, file) {
 	try {
 		const stat = fs.statSync(targetPath);
-		if (!stat.isFile()) return false;
-		return stat.size === file.size;
+		if (!stat.isFile() || stat.size !== file.size) return false;
+		if (!file.sha256) return true;
+		const expectedMeta = formatEmbeddedAddonMeta(file.sha256, stat);
+		try {
+			if (fs.readFileSync(embeddedAddonMetaPath(targetPath), "utf8").trim() === expectedMeta) {
+				return true;
+			}
+		} catch {
+			// Fall through to authoritative content hash check.
+		}
+		if (sha256Hex(fs.readFileSync(targetPath)) !== file.sha256) return false;
+		writeEmbeddedAddonMeta(targetPath, file.sha256);
+		return true;
 	} catch (err) {
 		if (err && err.code === "ENOENT") return false;
 		throw err;
@@ -493,7 +541,16 @@ export function extractEmbeddedAddons({ files, targetDir }) {
 		if (content.length !== file.size) {
 			throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 		}
+		if (file.sha256) {
+			const actualHash = sha256Hex(content);
+			if (actualHash !== file.sha256) {
+				throw new Error(
+					`Embedded addon checksum mismatch for ${file.filename}: expected ${file.sha256}, got ${actualHash}`,
+				);
+			}
+		}
 		writeEmbeddedAddonFile(targetPath, content);
+		if (file.sha256) writeEmbeddedAddonMeta(targetPath, file.sha256);
 		writtenPaths.push(targetPath);
 	}
 	return writtenPaths;
@@ -586,18 +643,49 @@ function isCompatiblePreSentinelNativeAddon(bindings, diskHasExpectedStamp) {
 	);
 }
 
+function formatMissingExportList(missingExports) {
+	if (missingExports.length <= 6) return missingExports.join(", ");
+	return `${missingExports.slice(0, 6).join(", ")} (+${missingExports.length - 6} more)`;
+}
+
+/**
+ * Return every symbol from `requiredExports` that `bindings` fails to export
+ * as a function/constructor.
+ * @param {Record<string, unknown>} bindings
+ * @param {readonly string[]} [requiredExports]
+ * @returns {string[]}
+ */
+export function findMissingNativeExports(bindings, requiredExports = REQUIRED_NATIVE_EXPORTS) {
+	if (!requiredExports || requiredExports.length === 0) return [];
+	const missing = [];
+	for (const name of requiredExports) {
+		if (typeof bindings[name] !== "function") missing.push(name);
+	}
+	return missing;
+}
+
 export function validateLoadedBindings(ctx, bindings, candidate) {
 	// In workspace dev (running out of `packages/natives/native/` rather than a
 	// `node_modules` install or a compiled bundle) the local `.node` only gains
-	// the new release stamp after `bun --cwd=packages/natives run build`. Skip
-	// validation there so a stale post-pull dev tree boots while the rebuild
-	// completes; install and compiled-binary paths still validate. The mismatch
-	// is not swallowed silently: `native/index.js` exports `missingNativeExport`
-	// for every symbol the stale addon predates, so the first call through one
-	// reports the addon, both releases, and the rebuild command.
+	// the new release stamp/exports after `bun --cwd=packages/natives run build`.
+	// Skip hard rejection there so a stale post-pull dev tree boots while the
+	// rebuild completes; install and compiled-binary paths still validate both
+	// release stamp and required ABI exports. The mismatch is not swallowed
+	// silently: `describeLoadedAddon` marks it `stale` and `native/index.js`
+	// exports `missingNativeExport` / `missingNativeClass` stubs naming the
+	// addon, release/ABI drift, and the rebuild command.
 	if (ctx.isWorkspaceLoad) return;
 	const residentVersion = bindingsReleaseVersion(bindings);
-	if (residentVersion === ctx.packageVersion) return;
+	if (residentVersion === ctx.packageVersion) {
+		const missingExports = findMissingNativeExports(bindings, ctx.requiredExports ?? []);
+		if (missingExports.length === 0) return;
+		throw new Error(
+			`Loaded ${candidate}, which reports @oh-my-pi/pi-natives@${residentVersion}, but is missing ` +
+				`required native exports expected by this build (${formatMissingExportList(missingExports)}). ` +
+				`The .node file on disk predates this build's JS wrapper despite sharing @${ctx.packageVersion} — ` +
+				"rebuild it with `bun run build:native` or reinstall @oh-my-pi/pi-natives to re-sync.",
+		);
+	}
 
 	// The bindings report another release (or none). Distinguish two failure
 	// modes by what the file on disk carries:
@@ -644,18 +732,21 @@ let loadedAddon = null;
 
 /**
  * Describe a loaded addon so a symbol it predates can name the file, the
- * release the file came from, and the release this tree expects.
+ * release the file came from, any missing required ABI exports, and the
+ * release this tree expects.
  * @param {Record<string, unknown>} bindings
  * @param {string} candidate
- * @param {{ packageVersion: string }} ctx
+ * @param {{ packageVersion: string; requiredExports?: readonly string[] }} ctx
  */
-function describeLoadedAddon(bindings, candidate, ctx) {
+export function describeLoadedAddon(bindings, candidate, ctx) {
 	const version = bindingsReleaseVersion(bindings);
+	const missingExports = findMissingNativeExports(bindings, ctx.requiredExports ?? REQUIRED_NATIVE_EXPORTS);
 	return {
 		path: candidate,
 		version,
 		packageVersion: ctx.packageVersion,
-		stale: version !== ctx.packageVersion,
+		stale: version !== ctx.packageVersion || missingExports.length > 0,
+		...(missingExports.length > 0 ? { missingExports } : {}),
 	};
 }
 
@@ -748,6 +839,12 @@ export function missingNativeExportMessage(symbolName, addon = loadedAddon) {
 	if (!addon.stale) {
 		return `@oh-my-pi/pi-natives export \`${symbolName}\` is missing from ${addon.path}; ${rebuild}.`;
 	}
+	if (addon.version === addon.packageVersion) {
+		return (
+			`@oh-my-pi/pi-natives export \`${symbolName}\` is missing: ${addon.path} carries ` +
+			`@oh-my-pi/pi-natives@${addon.version} but predates this build's native ABI — ${rebuild}.`
+		);
+	}
 	const loaded = addon.version
 		? `the @oh-my-pi/pi-natives@${addon.version} addon`
 		: "an addon without a release stamp";
@@ -758,19 +855,28 @@ export function missingNativeExportMessage(symbolName, addon = loadedAddon) {
 }
 
 /**
- * One-line notice for a workspace tree running an addon from another release.
+ * One-line notice for a workspace tree running an addon from another release
+ * or missing required ABI exports from the current checkout.
  *
  * The missing-symbol stubs only speak when a caller touches a symbol the addon
  * does not carry. A symbol it does carry runs that release's behaviour — an
  * older shell, an older grep — with no marker at all, so this notice is the
  * only provenance those failures get.
  *
- * `stale` is any release difference, so the wording must not assume the addon
- * is the older side.
+ * `stale` is any release or required-ABI difference, so the wording must not
+ * assume the addon is the older side.
  * @param {NonNullable<ReturnType<typeof nativeAddonStatus>>} addon
  * @returns {string}
  */
 export function staleWorkspaceAddonNotice(addon) {
+	if (addon.version === addon.packageVersion && addon.missingExports && addon.missingExports.length > 0) {
+		return (
+			`[omp-natives] ${addon.path} carries @oh-my-pi/pi-natives@${addon.version}, but is missing ` +
+			`required native exports (${formatMissingExportList(addon.missingExports)}). ` +
+			"Symbols this checkout expects may be missing and shared ones may behave differently; " +
+			"run `bun run build:native` before trusting results from this tree.\n"
+		);
+	}
 	const loaded = addon.version ? `@oh-my-pi/pi-natives@${addon.version}` : "an addon without a release stamp";
 	return (
 		`[omp-natives] ${addon.path} is ${loaded}, but this checkout is @${addon.packageVersion}. ` +
@@ -993,6 +1099,7 @@ export function initLoaderContext(overrides = {}) {
 		candidates,
 		isWorkspaceLoad,
 		nativesDir,
+		requiredExports: REQUIRED_NATIVE_EXPORTS,
 	};
 }
 

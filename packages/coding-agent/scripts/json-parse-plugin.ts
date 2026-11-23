@@ -30,9 +30,14 @@ export function createJsonParsePlugin(minBytes: number = DEFAULT_MIN_BYTES): Bun
 				if (file.size < minBytes) return undefined;
 				const text = await file.text();
 				JSON.parse(text);
-				// `packages/catalog/src/models.ts` imports `models.json` with `{ type: "file" }`
-				// and parses it lazily so the ~25 MiB compact AST is not pinned on startup.
-				if (/(?:^|[/\\])(?:packages[/\\]catalog|@oh-my-pi[/\\]pi-catalog)[/\\]src[/\\]models\.json$/.test(path)) {
+				// `packages/catalog/src/models.ts` and `compat/rules-loader.ts` import
+				// `models.json` and `rules.json` with `{ type: "file" }` and parse them
+				// lazily so startup does not pin their ASTs and idle trim can release them.
+				if (
+					/(?:^|[/\\])(?:packages[/\\]catalog|@oh-my-pi[/\\]pi-catalog)[/\\]src[/\\](?:models\.json|compat[/\\]rules\.json)$/.test(
+						path,
+					)
+				) {
 					return {
 						contents: `import * as path from "node:path";
 import asset from ${JSON.stringify(`omp-json-asset:${path}`)};

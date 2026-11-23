@@ -69,14 +69,25 @@ describe("native addon embedding", () => {
 			);
 			expect(embeddedAddon.platformTag).toBe("win32-arm64");
 			expect(embeddedAddon.version).toBe("18.1.1");
+			const expectedSha256 = new Bun.CryptoHasher("sha256").update(addon).digest("hex");
 			expect(embeddedAddon.files).toEqual([
 				{
 					variant: "default",
 					filename: "pi_natives.win32-arm64.node",
 					size: addon.length,
+					sha256: expectedSha256,
 					zstdPath: path.join(await fs.realpath(outDir), "pi_natives.win32-arm64.node.zst"),
 				},
 			]);
+			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([
+				path.join(cacheDir, "pi_natives.win32-arm64.node"),
+			]);
+			expect(await Bun.file(path.join(cacheDir, "pi_natives.win32-arm64.node")).text()).toBe(addon);
+			// Second extraction with identical content is a no-op.
+			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+			// Same-size different-content file in cache must be overwritten (protects two builds sharing one version).
+			const tampered = "X".repeat(addon.length);
+			await Bun.write(path.join(cacheDir, "pi_natives.win32-arm64.node"), tampered);
 			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([
 				path.join(cacheDir, "pi_natives.win32-arm64.node"),
 			]);

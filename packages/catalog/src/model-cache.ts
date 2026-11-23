@@ -15,7 +15,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import RULES from "./compat/rules.json" with { type: "json" };
+import { getRulesMaterializationTag } from "./compat/rules-loader";
 import type { Api, Model } from "./types";
 
 // Rows persist fully materialized Models so compatible warm-cache reads do not
@@ -53,9 +53,7 @@ const MODEL_MATERIALIZATION_VERSION = 2;
 let cachedMaterializationPolicy: string | undefined;
 function materializationPolicy(): string {
 	if (cachedMaterializationPolicy === undefined) {
-		cachedMaterializationPolicy =
-			`app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${RULES.version}-` +
-			Bun.hash(JSON.stringify(RULES)).toString(36);
+		cachedMaterializationPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:${getRulesMaterializationTag()}`;
 	}
 	return cachedMaterializationPolicy;
 }
@@ -386,6 +384,12 @@ function closeSharedDb(): void {
 	sharedDb.close();
 	sharedDb = null;
 	sharedDbPath = null;
+}
+
+/** Release in-memory decoded cache memos without closing open SQLite handles. */
+export function clearModelCacheIdleCaches(): void {
+	readRowCache.clear();
+	parsedPayloads.clear();
 }
 
 /**

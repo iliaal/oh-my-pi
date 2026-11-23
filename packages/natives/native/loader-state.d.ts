@@ -4,6 +4,8 @@ export interface EmbeddedAddonFile {
 	filename: string;
 	/** Decompressed addon size in bytes. */
 	size: number;
+	/** SHA-256 hex digest of the decompressed addon bytes, when emitted by embed-native. */
+	sha256?: string;
 	/** Embedded zstd frame holding the addon bytes. */
 	zstdPath: string;
 }
@@ -73,6 +75,7 @@ export interface NativeLoaderContext {
 	candidates: string[];
 	isWorkspaceLoad: boolean;
 	nativesDir: string;
+	requiredExports: readonly string[];
 }
 
 export function initLoaderContext(overrides?: InitLoaderContextOverrides): NativeLoaderContext;
@@ -113,7 +116,19 @@ export function selectCpuVariant(input: SelectCpuVariantInput): SelectCpuVariant
 export interface ValidateLoadedBindingsContext {
 	isWorkspaceLoad: boolean;
 	packageVersion: string;
+	requiredExports?: readonly string[];
 }
+
+export function findMissingNativeExports(
+	bindings: Record<string, unknown>,
+	requiredExports?: readonly string[],
+): string[];
+
+export function describeLoadedAddon(
+	bindings: Record<string, unknown>,
+	candidate: string,
+	ctx: { packageVersion: string; requiredExports?: readonly string[] },
+): NativeAddonStatus;
 
 export function validateLoadedBindings(
 	ctx: ValidateLoadedBindingsContext,
@@ -129,8 +144,10 @@ export interface NativeAddonStatus {
 	version: string | null;
 	/** `package.json#version` of the loader that loaded it. */
 	packageVersion: string;
-	/** True when the addon carries a different release than this package. */
+	/** True when the addon carries a different release or lacks required ABI exports. */
 	stale: boolean;
+	/** Required ABI exports missing from the loaded addon, when non-empty. */
+	missingExports?: string[];
 }
 
 /** The addon behind this process's exports; `null` before a successful load. */

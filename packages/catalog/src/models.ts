@@ -128,6 +128,17 @@ export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 	const models = getProviderModels(provider);
 	return models ? (Array.from(models.values()) as Model<Api>[]) : [];
 }
+
+/** Release decoded bundled-model maps and burst-held compact AST while idle. */
+export function clearBundledModelsIdleCache(): void {
+	if (catalogReleaseTimer) {
+		clearTimeout(catalogReleaseTimer);
+		catalogReleaseTimer = undefined;
+	}
+	catalogBurstHold = undefined;
+	catalogRef = undefined;
+	modelRegistry.clear();
+}
 /** Resolve display semantics without mistaking an absent rate card for a free model. */
 export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingStatus">): ModelPricingStatus {
 	const cost = getEffectiveTokenCost(model.cost);

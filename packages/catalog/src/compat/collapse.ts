@@ -479,15 +479,26 @@ function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readon
 	return families;
 }
 
-/** Provider id → reviewed collapse table. The CCA providers diverge on thinking transport. */
-const REVIEWED_COLLAPSE_TABLES: Readonly<Record<string, VariantCollapseTable>> = buildCompiledTables();
+/** Provider id → reviewed collapse table. Built lazily and releasable on idle. */
+let reviewedCollapseTables: Readonly<Record<string, VariantCollapseTable>> | undefined;
+
+function getReviewedCollapseTables(): Readonly<Record<string, VariantCollapseTable>> {
+	reviewedCollapseTables ??= buildCompiledTables();
+	return reviewedCollapseTables;
+}
+
+/** Release compiled collapse tables and their symbol-attached alias indexes while idle. */
+export function clearCollapseIdleCaches(): void {
+	reviewedCollapseTables = undefined;
+}
 
 /**
  * Return the reviewed collapse table compiled for `provider`, when declared.
  * Discovery uses this accessor to preserve injectable table seams.
  */
 export function reviewedCollapseTable(provider: string): VariantCollapseTable | undefined {
-	return REVIEWED_COLLAPSE_TABLES[provider] ?? REVIEWED_COLLAPSE_TABLES[provider.toLowerCase()];
+	const tables = getReviewedCollapseTables();
+	return tables[provider] ?? tables[provider.toLowerCase()];
 }
 
 /**
@@ -1363,7 +1374,7 @@ export interface BareVariantAliasHit {
 export function resolveBareVariantSelector(modelId: string): BareVariantAliasHit | undefined {
 	const normalized = modelId.trim().toLowerCase();
 	const providerIds = new Set<string>();
-	for (const provider in REVIEWED_COLLAPSE_TABLES) providerIds.add(provider);
+	for (const provider in getReviewedCollapseTables()) providerIds.add(provider);
 	for (const provider of dynamicAliasIndexes.keys()) providerIds.add(provider);
 	for (const provider of providerIds) {
 		const hit = resolveRegisteredVariantAlias(provider, normalized);

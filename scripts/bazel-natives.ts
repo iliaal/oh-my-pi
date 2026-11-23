@@ -44,6 +44,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { REQUIRED_NATIVE_EXPORTS } from "../packages/natives/native/required-exports.js";
 import { detectHostAvx2Support, detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, nativesPackageVersion, stampNativeVersion } from "./stamp-native-version";
 
@@ -309,6 +310,7 @@ export async function verifyHostAddonLoads(
 	destPath: string,
 	timeoutMs: number = ADDON_LOAD_PROBE_TIMEOUT_MS,
 	expectedVersion?: string,
+	requiredExports?: readonly string[],
 ): Promise<void> {
 	// With `expectedVersion`, the loaded addon must also report it through
 	// `__piNativesBuildVersion()`: proof the Rust stamp slot and the stamp tool
@@ -318,10 +320,16 @@ export async function verifyHostAddonLoads(
 			? ""
 			: `const reported = typeof m.exports.__piNativesBuildVersion === "function" ? m.exports.__piNativesBuildVersion() : undefined; ` +
 				`if (reported !== ${JSON.stringify(expectedVersion)}) { console.error("addon reports build version " + JSON.stringify(reported) + ", expected " + ${JSON.stringify(JSON.stringify(expectedVersion))}); process.exit(1); }`;
+	const exportsCheck =
+		requiredExports === undefined || requiredExports.length === 0
+			? ""
+			: `const missing = ${JSON.stringify(requiredExports)}.filter(name => typeof m.exports[name] !== "function"); ` +
+				`if (missing.length > 0) { console.error("addon is missing required native exports: " + missing.slice(0, 10).join(", ") + (missing.length > 10 ? " (+" + (missing.length - 10) + " more)" : "")); process.exit(1); }`;
 	const probe =
 		`const m = { exports: {} }; try { process.dlopen(m, ${JSON.stringify(destPath)}); } ` +
 		"catch (error) { console.error(error && error.message ? error.message : String(error)); process.exit(1); } " +
-		versionCheck;
+		versionCheck +
+		exportsCheck;
 	const proc = Bun.spawn([process.execPath, "-e", probe], { stdout: "ignore", stderr: "pipe" });
 	let timedOut = false;
 	const timer = setTimeout(() => {
@@ -481,7 +489,12 @@ async function buildLocalHostAddon(host: HostInfo, destDir: string): Promise<voi
 		await installAddon(builtPath, path.join(destDir, filename), await nativesPackageVersion(), false);
 	}
 	console.log(`installed ${filename} → ${path.join(destDir, filename)}`);
-	await verifyHostAddonLoads(path.join(destDir, filename), undefined, await nativesPackageVersion());
+	await verifyHostAddonLoads(
+		path.join(destDir, filename),
+		undefined,
+		await nativesPackageVersion(),
+		REQUIRED_NATIVE_EXPORTS,
+	);
 }
 
 async function main(): Promise<void> {
@@ -605,7 +618,12 @@ async function main(): Promise<void> {
 		);
 		if (!options.source) await verifyLinuxAddon(destPath);
 		if (probeFilename && path.basename(output) === probeFilename) {
-			await verifyHostAddonLoads(destPath, undefined, stamped ? version : undefined);
+			await verifyHostAddonLoads(
+				destPath,
+				undefined,
+				stamped ? version : undefined,
+				options.source ? undefined : REQUIRED_NATIVE_EXPORTS,
+			);
 		}
 	}
 }

@@ -21,12 +21,14 @@ import { describe, expect, it } from "bun:test";
 import "../native";
 import type { NativeAddonStatus } from "../native/loader-state.js";
 import {
+	describeLoadedAddon,
 	missingNativeClass,
 	missingNativeExport,
 	missingNativeExportMessage,
 	nativeAddonStatus,
 	reportStaleWorkspaceAddon,
 	staleWorkspaceAddonNotice,
+	validateLoadedBindings,
 } from "../native/loader-state.js";
 
 const addonPath = "/w/packages/natives/native/pi_natives.linux-x64-modern.node";
@@ -99,6 +101,40 @@ describe("native exports missing from a stale addon", () => {
 
 	it("keeps a class absence a plain undefined on a current addon", () => {
 		expect(missingNativeClass("MacOSFrontApp", status({ version: "18.2.6", stale: false }))).toBeUndefined();
+	});
+
+	it("marks a same-version addon missing required ABI exports as stale and emits actionable errors", () => {
+		const stockBindings = {
+			__piNativesBuildVersion: () => "19.1.0",
+			countTokens: () => 0,
+		};
+		const described = describeLoadedAddon(stockBindings, addonPath, {
+			packageVersion: "19.1.0",
+			requiredExports: ["countTokens", "truncateToTokens"],
+		});
+		expect(described.stale).toBe(true);
+		expect(described.missingExports).toEqual(["truncateToTokens"]);
+
+		// Workspace mode: missing symbol becomes a throwing stub naming ABI drift + rebuild.
+		const stub = missingNativeExport("truncateToTokens", described);
+		expect(typeof stub).toBe("function");
+		expect(() => stub?.()).toThrow("truncateToTokens");
+		expect(() => stub?.()).toThrow("predates this build's native ABI");
+		expect(() => stub?.()).toThrow("bun run build:native");
+
+		// Workspace notice lists the missing symbols.
+		const notice = staleWorkspaceAddonNotice(described);
+		expect(notice).toContain("truncateToTokens");
+		expect(notice).toContain("bun run build:native");
+
+		// Installed/compiled mode: validateLoadedBindings fails eagerly at load time.
+		expect(() =>
+			validateLoadedBindings(
+				{ isWorkspaceLoad: false, packageVersion: "19.1.0", requiredExports: ["countTokens", "truncateToTokens"] },
+				stockBindings,
+				addonPath,
+			),
+		).toThrow("missing required native exports expected by this build (truncateToTokens)");
 	});
 });
 
