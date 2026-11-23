@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -92,6 +92,160 @@ describe("native addon embedding", () => {
 				path.join(cacheDir, "pi_natives.win32-arm64.node"),
 			]);
 			expect(await Bun.file(path.join(cacheDir, "pi_natives.win32-arm64.node")).text()).toBe(addon);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("detects a same-size in-place rewrite immediately after a successful check", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-embed-"));
+		const nativeDir = path.join(root, "native");
+		const outDir = path.join(root, "out");
+		const cacheDir = path.join(root, "cache");
+		const addon = "binary__piNativesV18_1_1\0";
+		try {
+			await Bun.write(path.join(nativeDir, "pi_natives.win32-arm64.node"), addon);
+			await fs.mkdir(cacheDir);
+			const files = await embeddedAddonFiles({ platform: "win32", arch: "arm64", nativeDir, version: "18.1.1" });
+			for (const filePath in files) {
+				await Bun.write(path.join(outDir, path.basename(filePath)), files[filePath]);
+			}
+			const { embeddedAddon }: { embeddedAddon: EmbeddedAddon } = await import(
+				path.join(outDir, "embedded-addon.js")
+			);
+			const targetPath = path.join(cacheDir, "pi_natives.win32-arm64.node");
+			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+
+			for (let i = 0; i < 16; i++) {
+				const before = await fs.stat(targetPath, { bigint: true });
+				await Bun.write(targetPath, (i % 2 === 0 ? "X" : "Y").repeat(addon.length));
+				const after = await fs.stat(targetPath, { bigint: true });
+				expect(after.ino).toBe(before.ino);
+				expect(after.size).toBe(before.size);
+
+				expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+				expect(await Bun.file(targetPath).text()).toBe(addon);
+				expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("detects a same-size in-place rewrite even after utimes restores original atime and mtime", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-embed-"));
+		const nativeDir = path.join(root, "native");
+		const outDir = path.join(root, "out");
+		const cacheDir = path.join(root, "cache");
+		const addon = "binary__piNativesV18_1_1\0";
+		try {
+			await Bun.write(path.join(nativeDir, "pi_natives.win32-arm64.node"), addon);
+			await fs.mkdir(cacheDir);
+			const files = await embeddedAddonFiles({ platform: "win32", arch: "arm64", nativeDir, version: "18.1.1" });
+			for (const filePath in files) {
+				await Bun.write(path.join(outDir, path.basename(filePath)), files[filePath]);
+			}
+			const { embeddedAddon }: { embeddedAddon: EmbeddedAddon } = await import(
+				path.join(outDir, "embedded-addon.js")
+			);
+			const targetPath = path.join(cacheDir, "pi_natives.win32-arm64.node");
+			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+
+			// Pin atime/mtime to a whole-second boundary, then advance clock past the 2s racy-stamp window so the sidecar is active.
+			const pinnedTime = new Date(1_700_000_000_000);
+			await fs.utimes(targetPath, pinnedTime, pinnedTime);
+			const realNow = Date.now();
+			setSystemTime(new Date(realNow + 5_000));
+			try {
+				expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+				expect(await Bun.file(`${targetPath}.sha256`).exists()).toBe(true);
+				const before = await fs.stat(targetPath, { bigint: true });
+
+				// Wait past coarse kernel/NTFS ctime tick (~15.6 ms) before rewriting in-place and restoring exact atime/mtime.
+				await Bun.sleep(25);
+				await Bun.write(targetPath, "Y".repeat(addon.length));
+				await fs.utimes(targetPath, pinnedTime, pinnedTime);
+				const after = await fs.stat(targetPath, { bigint: true });
+				expect(after.ino).toBe(before.ino);
+				expect(after.dev).toBe(before.dev);
+				expect(after.size).toBe(before.size);
+				expect(after.mtimeNs).toBe(before.mtimeNs);
+				expect(after.ctimeNs).not.toBe(before.ctimeNs);
+
+				// Keep the rewritten file outside the 2s racy window so only ctimeNs in the sidecar invalidates it.
+				setSystemTime(new Date(realNow + 10_000));
+				expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+				expect(await Bun.file(targetPath).text()).toBe(addon);
+			} finally {
+				setSystemTime();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("takes the sidecar fast path without recomputing the content hash for an unchanged file", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-embed-"));
+		const nativeDir = path.join(root, "native");
+		const outDir = path.join(root, "out");
+		const cacheDir = path.join(root, "cache");
+		const addon = "binary__piNativesV18_1_1\0";
+		try {
+			await Bun.write(path.join(nativeDir, "pi_natives.win32-arm64.node"), addon);
+			await fs.mkdir(cacheDir);
+			const files = await embeddedAddonFiles({ platform: "win32", arch: "arm64", nativeDir, version: "18.1.1" });
+			for (const filePath in files) {
+				await Bun.write(path.join(outDir, path.basename(filePath)), files[filePath]);
+			}
+			const { embeddedAddon }: { embeddedAddon: EmbeddedAddon } = await import(
+				path.join(outDir, "embedded-addon.js")
+			);
+			const targetPath = path.join(cacheDir, "pi_natives.win32-arm64.node");
+			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+
+			const OriginalCryptoHasher = Bun.CryptoHasher;
+			let hashCalls = 0;
+			class CountingCryptoHasher extends OriginalCryptoHasher {
+				constructor(...args: ConstructorParameters<typeof OriginalCryptoHasher>) {
+					hashCalls += 1;
+					super(...args);
+				}
+			}
+			setSystemTime(new Date(Date.now() + 5_000));
+			try {
+				// First check outside the 2s racy window hashes once and writes the 6-field sidecar.
+				expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+				expect(await Bun.file(`${targetPath}.sha256`).exists()).toBe(true);
+
+				Bun.CryptoHasher = CountingCryptoHasher;
+				try {
+					expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+					expect(hashCalls).toBe(0);
+
+					// A legacy 4-field sidecar must fall back to the authoritative content hash and upgrade the sidecar.
+					const legacyStat = await fs.stat(targetPath);
+					await Bun.write(
+						`${targetPath}.sha256`,
+						`${embeddedAddon.files[0].sha256} ${legacyStat.size} ${legacyStat.ino} ${Math.trunc(legacyStat.mtimeMs)}`,
+					);
+					expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+					expect(hashCalls).toBe(1);
+					expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+					expect(hashCalls).toBe(1);
+
+					// Removing the sidecar must fall back to the authoritative content hash and regenerate the sidecar.
+					await fs.rm(`${targetPath}.sha256`);
+					expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+					expect(hashCalls).toBe(2);
+					expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+					expect(hashCalls).toBe(2);
+				} finally {
+					Bun.CryptoHasher = OriginalCryptoHasher;
+				}
+			} finally {
+				setSystemTime();
+			}
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}

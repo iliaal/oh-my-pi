@@ -462,19 +462,56 @@ function sha256Hex(bytes) {
 	return crypto.createHash("sha256").update(bytes).digest("hex");
 }
 
+const EMBEDDED_ADDON_RACY_STAMP_WINDOW_NS = 2_000_000_000n;
+const embeddedAddonIsolateId = Math.random().toString(36).slice(2, 10);
+let embeddedAddonTempNonce = 0;
+
+function nextEmbeddedAddonTempPath(basePath) {
+	embeddedAddonTempNonce += 1;
+	return `${basePath}.tmp.${process.pid}.${embeddedAddonIsolateId}.${Date.now()}.${embeddedAddonTempNonce}`;
+}
+
 function embeddedAddonMetaPath(targetPath) {
 	return `${targetPath}.sha256`;
 }
 
 function formatEmbeddedAddonMeta(sha256, stat) {
-	return `${sha256} ${stat.size} ${stat.ino} ${Math.trunc(stat.mtimeMs)}`;
+	return `${sha256} ${stat.size} ${stat.ino} ${stat.dev} ${stat.mtimeNs} ${stat.ctimeNs}`;
 }
 
-function writeEmbeddedAddonMeta(targetPath, sha256) {
+function sameEmbeddedAddonStat(a, b) {
+	return (
+		a.size === b.size &&
+		a.ino === b.ino &&
+		a.dev === b.dev &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs
+	);
+}
+
+// Git's racy-clean rule: stats younger than 2s are never memoized or trusted
+// from a sidecar because coarse-timestamp filesystems can leave the full stat
+// unchanged across an in-place same-size rewrite in the same tick.
+function isEmbeddedAddonStatRacy(stat, checkedAtMs) {
+	const changedNs = stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs;
+	return BigInt(checkedAtMs) * 1_000_000n - changedNs < EMBEDDED_ADDON_RACY_STAMP_WINDOW_NS;
+}
+
+function removeEmbeddedAddonMeta(targetPath) {
 	try {
-		const stat = fs.statSync(targetPath);
+		fs.unlinkSync(embeddedAddonMetaPath(targetPath));
+	} catch {
+		// Best-effort cleanup only.
+	}
+}
+
+function writeEmbeddedAddonMeta(targetPath, sha256, expectedStat, checkedAtMs) {
+	try {
+		if (isEmbeddedAddonStatRacy(expectedStat, checkedAtMs)) return;
+		const stat = fs.statSync(targetPath, { bigint: true });
+		if (!stat.isFile() || !sameEmbeddedAddonStat(stat, expectedStat)) return;
 		const metaPath = embeddedAddonMetaPath(targetPath);
-		const tempPath = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+		const tempPath = nextEmbeddedAddonTempPath(metaPath);
 		try {
 			fs.writeFileSync(tempPath, formatEmbeddedAddonMeta(sha256, stat), "utf8");
 			fs.renameSync(tempPath, metaPath);
@@ -492,19 +529,22 @@ function writeEmbeddedAddonMeta(targetPath, sha256) {
 
 function isEmbeddedAddonFileCurrent(targetPath, file) {
 	try {
-		const stat = fs.statSync(targetPath);
-		if (!stat.isFile() || stat.size !== file.size) return false;
+		const checkedAtMs = Date.now();
+		const stat = fs.statSync(targetPath, { bigint: true });
+		if (!stat.isFile() || !Number.isInteger(file.size) || stat.size !== BigInt(file.size)) return false;
 		if (!file.sha256) return true;
-		const expectedMeta = formatEmbeddedAddonMeta(file.sha256, stat);
-		try {
-			if (fs.readFileSync(embeddedAddonMetaPath(targetPath), "utf8").trim() === expectedMeta) {
-				return true;
+		if (!isEmbeddedAddonStatRacy(stat, checkedAtMs)) {
+			const expectedMeta = formatEmbeddedAddonMeta(file.sha256, stat);
+			try {
+				if (fs.readFileSync(embeddedAddonMetaPath(targetPath), "utf8").trim() === expectedMeta) {
+					return true;
+				}
+			} catch {
+				// Fall through to authoritative content hash check.
 			}
-		} catch {
-			// Fall through to authoritative content hash check.
 		}
 		if (sha256Hex(fs.readFileSync(targetPath)) !== file.sha256) return false;
-		writeEmbeddedAddonMeta(targetPath, file.sha256);
+		writeEmbeddedAddonMeta(targetPath, file.sha256, stat, checkedAtMs);
 		return true;
 	} catch (err) {
 		if (err && err.code === "ENOENT") return false;
@@ -513,7 +553,7 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 }
 
 function writeEmbeddedAddonFile(targetPath, content) {
-	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+	const tempPath = nextEmbeddedAddonTempPath(targetPath);
 	try {
 		fs.writeFileSync(tempPath, content, { mode: 0o755 });
 		fs.renameSync(tempPath, targetPath);
@@ -550,7 +590,7 @@ export function extractEmbeddedAddons({ files, targetDir }) {
 			}
 		}
 		writeEmbeddedAddonFile(targetPath, content);
-		if (file.sha256) writeEmbeddedAddonMeta(targetPath, file.sha256);
+		removeEmbeddedAddonMeta(targetPath);
 		writtenPaths.push(targetPath);
 	}
 	return writtenPaths;
