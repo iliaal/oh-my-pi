@@ -6,6 +6,8 @@ import * as path from "node:path";
 const cli = process.argv.slice(2).map(arg => (arg.includes("/") ? path.resolve(arg) : arg));
 assert(cli.length > 0, "Usage: bun scripts/install-tests/yield-report.ts <cli> [cli entrypoint]");
 const work = await fs.mkdtemp(path.join(os.tmpdir(), "omp-yield-report-"));
+const homeDir = path.join(work, "home");
+const nativesDir = path.join(work, "natives");
 const cwd = path.join(work, "project");
 const agentDir = path.join(work, "agent");
 const sessionDir = path.join(work, "sessions");
@@ -65,9 +67,11 @@ const server = Bun.serve({
 try {
 	await Promise.all(
 		[
+			homeDir,
+			nativesDir,
 			cwd,
 			agentDir,
-			...["config", "xdg-config", "xdg-data/omp", "xdg-state/omp", "xdg-cache/omp", "session-owners"].map(dir =>
+			...["xdg-config", "xdg-data/omp", "xdg-state/omp", "xdg-cache/omp", "session-owners"].map(dir =>
 				path.join(work, dir),
 			),
 		].map(dir => fs.mkdir(dir, { recursive: true })),
@@ -158,8 +162,10 @@ export default function (api) {
 			cwd,
 			env: {
 				PATH: process.env.PATH,
-				HOME: os.homedir(),
-				PI_CONFIG_DIR: path.relative(os.homedir(), path.join(work, "config")),
+				HOME: homeDir,
+				USERPROFILE: homeDir,
+				PI_CONFIG_DIR: ".omp",
+				PI_NATIVES_DIR: nativesDir,
 				PI_CODING_AGENT_DIR: agentDir,
 				PI_TEST_SESSION_OWNERS_DIR: path.join(work, "session-owners"),
 				XDG_CONFIG_HOME: path.join(work, "xdg-config"),
