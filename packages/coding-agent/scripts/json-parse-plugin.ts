@@ -1,7 +1,7 @@
 import type { BunPlugin } from "bun";
 
 /** Assets below this size stay object literals. */
-const DEFAULT_MIN_BYTES = 256 * 1024;
+const DEFAULT_MIN_BYTES = 64 * 1024;
 
 /**
  * Load large JSON from compressed assets without retaining its source in bytecode.
@@ -30,13 +30,14 @@ export function createJsonParsePlugin(minBytes: number = DEFAULT_MIN_BYTES): Bun
 				if (file.size < minBytes) return undefined;
 				const text = await file.text();
 				JSON.parse(text);
-				// `packages/catalog/src/models.ts` and `compat/rules-loader.ts` import
-				// `models.json` and `rules.json` with `{ type: "file" }` and parse them
-				// lazily so startup does not pin their ASTs and idle trim can release them.
+				// `models.ts`, `compat/rules-loader.ts`, and `theme/loader.ts` import these assets
+				// with `{ type: "file" }` and parse them lazily so startup does not pin their ASTs
+				// and idle trim can release them.
 				if (
 					/(?:^|[/\\])(?:packages[/\\]catalog|@oh-my-pi[/\\]pi-catalog)[/\\]src[/\\](?:models\.json|compat[/\\]rules\.json)$/.test(
 						path,
-					)
+					) ||
+					/(?:^|[/\\])(?:packages[/\\]tui|@oh-my-pi[/\\]pi-tui)[/\\]src[/\\]theme[/\\]defaults\.json$/.test(path)
 				) {
 					return {
 						contents: `import * as path from "node:path";

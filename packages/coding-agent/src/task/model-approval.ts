@@ -70,7 +70,9 @@ export interface PerCallModelGrants {
 	matchPreferences?: ModelMatchPreferences;
 }
 
-type ApprovalRegistry = Pick<ModelRegistry, "getAll" | "getAvailable">;
+type ApprovalRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & {
+	readonly snapshotVersion?: number;
+};
 
 /**
  * The one model an exact entry names: a literal catalog id wins over a `:level`
@@ -177,16 +179,24 @@ function resolveGrantPattern(
 interface ApprovalCacheKey {
 	authority: Settings;
 	revision: number;
-	catalog?: Model<Api>[];
+	snapshotVersion?: number;
+	catalog?: WeakRef<Model<Api>[]>;
 }
 
 function isCurrent(cached: ApprovalCacheKey | undefined, settings: Settings, registry?: ApprovalRegistry): boolean {
-	return (
-		cached !== undefined &&
-		cached.authority === settings.grantAuthority() &&
-		cached.revision === settings.revision &&
-		(cached.catalog === undefined || cached.catalog === registry?.getAll())
-	);
+	if (
+		cached === undefined ||
+		cached.authority !== settings.grantAuthority() ||
+		cached.revision !== settings.revision
+	) {
+		return false;
+	}
+	if (cached.snapshotVersion !== undefined) {
+		return registry?.snapshotVersion === cached.snapshotVersion;
+	}
+	if (cached.catalog === undefined) return true;
+	const catalog = cached.catalog.deref();
+	return catalog !== undefined && catalog === registry?.getAll();
 }
 
 type AdvertisedGrants = Omit<PerCallModelAdvertisement, "parentModelWithheld"> & { allowlists: string[][] };
@@ -236,7 +246,8 @@ function advertisedGrants(
 	return {
 		authority,
 		revision: settings.revision,
-		catalog: models?.catalog,
+		snapshotVersion: models ? registry?.snapshotVersion : undefined,
+		catalog: models && registry?.snapshotVersion === undefined ? new WeakRef(models.catalog) : undefined,
 		roles,
 		allowlist: [...new Set((operatorAllow.length > 0 ? operatorAllow : liveAllow).map(entry => entry.trim()))].filter(
 			entry => allowlistsAdmitIdentity(allowlists, entry),
@@ -313,10 +324,7 @@ function computeGranted(
  * disabled providers) or the catalog change. Like the spawn-time match preferences, a fuzzy role
  * value keeps its resolution meanwhile; a credential removed later fails the request itself.
  */
-const decisionCache = new WeakMap<
-	PerCallModelGrants,
-	ApprovalCacheKey & { catalog: Model<Api>[]; decisions: Map<string, boolean> }
->();
+const decisionCache = new WeakMap<PerCallModelGrants, ApprovalCacheKey & { decisions: Map<string, boolean> }>();
 
 /** Throw {@link PerCallModelError} unless `model` is an available chat model the configuration approves. */
 export function assertPerCallModelApproved(
@@ -326,11 +334,17 @@ export function assertPerCallModelApproved(
 ): void {
 	const target = formatModelStringWithRouting(model);
 	let cache = decisionCache.get(grants);
+	let catalog: Model<Api>[] | undefined;
 	if (!cache || !isCurrent(cache, grants.settings, registry)) {
+		const snapshotVersion = registry.snapshotVersion;
+		if (snapshotVersion === undefined) {
+			catalog = registry.getAll();
+		}
 		cache = {
 			authority: grants.settings.grantAuthority(),
 			revision: grants.settings.revision,
-			catalog: registry.getAll(),
+			snapshotVersion,
+			catalog: catalog ? new WeakRef(catalog) : undefined,
 			decisions: new Map(),
 		};
 		decisionCache.set(grants, cache);
@@ -345,7 +359,8 @@ export function assertPerCallModelApproved(
 		) {
 			throw new PerCallModelUnavailableError(`Per-call model ${target} is not an available chat model.`);
 		}
-		granted = computeGranted(model, target, grants, chat, cache.catalog);
+		catalog ??= cache.catalog?.deref() ?? registry.getAll();
+		granted = computeGranted(model, target, grants, chat, catalog);
 		cache.decisions.set(target, granted);
 	}
 	if (granted) return;

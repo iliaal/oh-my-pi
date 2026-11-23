@@ -445,6 +445,23 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+const liveModelRegistries = new Set<WeakRef<ModelRegistry>>();
+const modelRegistryFinalizer = new FinalizationRegistry<WeakRef<ModelRegistry>>(ref => {
+	liveModelRegistries.delete(ref);
+});
+
+/** Release materialized catalog snapshots across all live {@link ModelRegistry} instances. */
+export function releaseIdleModelRegistrySnapshots(): void {
+	for (const ref of liveModelRegistries) {
+		const registry = ref.deref();
+		if (!registry) {
+			liveModelRegistries.delete(ref);
+			continue;
+		}
+		registry.releaseIdleSnapshot();
+	}
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -459,6 +476,8 @@ export class ModelRegistry {
 	 */
 	#baseModels: Model<Api>[] = [];
 	#hasFullSnapshot = false;
+	#hasInPlaceMetadataPatch = false;
+	#snapshotVersion = 1;
 	#cachedStandardModelsByProvider: Map<string, Model<Api>[]> = new Map();
 	#pendingStandardCacheProviders: Set<string> = new Set();
 	#cachedDiscoverableModels: Model<Api>[] = [];
@@ -798,8 +817,50 @@ export class ModelRegistry {
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
 		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		const ref = new WeakRef(this);
+		liveModelRegistries.add(ref);
+		modelRegistryFinalizer.register(this, ref);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
+	}
+
+	/**
+	 * Monotonic revision bumped whenever the underlying model catalog changes
+	 * (reloads, discoveries, overrides, provider registrations, or metadata
+	 * patches). Unchanged by {@link releaseIdleSnapshot} and lazy recomposition
+	 * so caches can check freshness without forcing a full snapshot rebuild.
+	 */
+	get snapshotVersion(): number {
+		return this.#snapshotVersion;
+	}
+
+	/**
+	 * Release materialized full-catalog and per-provider lookup snapshots when
+	 * idle so bundled model arrays can be garbage-collected alongside catalog
+	 * idle eviction. Subsequent reads lazily recompose from retained layers.
+	 */
+	releaseIdleSnapshot(): boolean {
+		if (!this.#hasFullSnapshot && this.#internedStaticModels.size === 0 && this.#providerLookupSnapshots.size === 0) {
+			return false;
+		}
+		if (
+			this.#hasInPlaceMetadataPatch ||
+			this.#runtimeModelModifiers.size > 0 ||
+			this.#runtimeModelOverlays.length > 0 ||
+			this.#backgroundRefresh !== undefined ||
+			this.#discoveryLandingTail !== undefined ||
+			this.#discoveryRetry !== undefined ||
+			this.#credentialScopedCacheHydration !== undefined
+		) {
+			return false;
+		}
+		this.#models = [];
+		this.#unprojectedModels = [];
+		this.#baseModels = [];
+		this.#hasFullSnapshot = false;
+		this.#internedStaticModels.clear();
+		this.#providerLookupSnapshots.clear();
+		return true;
 	}
 
 	/**
@@ -986,6 +1047,7 @@ export class ModelRegistry {
 		this.#unprojectedModels = [];
 		this.#baseModels = [];
 		this.#hasFullSnapshot = false;
+		this.#snapshotVersion++;
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
 		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
@@ -1353,6 +1415,11 @@ export class ModelRegistry {
 		if (patch.contextWindow === undefined && patch.maxTokens === undefined && patch.input === undefined) {
 			return current;
 		}
+		this.#hasInPlaceMetadataPatch = true;
+		this.#snapshotVersion++;
+		// Idle trim may have released `#models`/`#unprojectedModels` while awaiting
+		// local runtime metadata discovery above; re-materialize before patching.
+		this.#ensureFullSnapshot();
 		const unprojected = resolveProviderModelReference(current.provider, current.id, this.#unprojectedModels);
 		if (unprojected) {
 			const patchedBase = applyModelPatch(unprojected, patch, "merge");
@@ -1600,6 +1667,8 @@ export class ModelRegistry {
 		this.#unprojectedModels = [];
 		this.#baseModels = [];
 		this.#hasFullSnapshot = false;
+		this.#hasInPlaceMetadataPatch = false;
+		this.#snapshotVersion++;
 		this.#cachedStandardModelsByProvider.clear();
 		this.#pendingStandardCacheProviders.clear();
 		this.#cachedAuthoritativeProviders.clear();
@@ -2681,6 +2750,7 @@ export class ModelRegistry {
 			}
 			this.#invalidateProviderModelCache(provider);
 		}
+		this.#snapshotVersion++;
 		if (!this.#hasFullSnapshot) return;
 
 		let baseModels = this.#baseModels;
@@ -4265,6 +4335,7 @@ export class ModelRegistry {
 	}
 
 	#clearRuntimeProviderState(providerName: string): void {
+		this.#snapshotVersion++;
 		this.#runtimeProviderApiKeys.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
 		this.#runtimeCommandConfigsByProvider.delete(providerName);
@@ -4529,6 +4600,7 @@ export class ModelRegistry {
 			} else {
 				this.#runtimeModelModifiers.delete(providerName);
 			}
+			this.#snapshotVersion++;
 			if (!this.#hasFullSnapshot) {
 				// Lazy compositions read runtime overlays directly. A whole-catalog
 				// modifier can affect providers beyond its owner, so discard every
@@ -4646,6 +4718,7 @@ export class ModelRegistry {
 				transportOverride,
 			);
 			this.#runtimeProviderOverrides.set(providerName, nextRuntimeOverride);
+			this.#snapshotVersion++;
 			if (this.#hasFullSnapshot) {
 				this.#unprojectedModels = this.#applyDiscoveryPolicies(
 					this.#unprojectedModels.map(model => {

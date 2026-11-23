@@ -1,7 +1,9 @@
 import { clearCatalogIdleCaches } from "@oh-my-pi/pi-catalog/idle-cache";
+import { clearBuiltinThemesIdleCache } from "@oh-my-pi/pi-tui/theme/loader";
 import { clearHighlightCache } from "@oh-my-pi/pi-tui/theme/tui-adapters";
 import { clearVisibleWidthCache } from "@oh-my-pi/pi-tui/utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils";
+import { releaseIdleModelRegistrySnapshots } from "../config/model-registry";
 
 /**
  * Quiet delay after the last active session turn settles before asking JSC to
@@ -17,15 +19,18 @@ export interface IdleMemoryTrimmerOptions {
 }
 
 /**
- * Release bounded render caches, then ask Bun/JSC to collect dead allocations
- * asynchronously and shed unused heap capacity and JIT code when idle.
+ * Release bounded render and catalog caches, then synchronously collect dead
+ * allocations before asking Bun/JSC to shed unused heap capacity and idle JIT
+ * code. Runs only after the idle quiet window with zero active turns.
  */
 export function trimRuntimeIdleMemory(): void {
 	clearHighlightCache();
 	clearVisibleWidthCache();
+	clearBuiltinThemesIdleCache();
+	releaseIdleModelRegistrySnapshots();
 	clearCatalogIdleCaches();
 	if (typeof Bun === "undefined") return;
-	if (typeof Bun.gc === "function") Bun.gc(false);
+	if (typeof Bun.gc === "function") Bun.gc(true);
 	if (typeof Bun.shrink === "function") Bun.shrink();
 }
 

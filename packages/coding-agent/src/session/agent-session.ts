@@ -1604,7 +1604,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#endComputerTurn();
 		} else if (this.#promptInFlightCount > 0) {
 			this.#acquirePowerAssertion();
-			this.#acquireIdleMemoryTrimLease();
+			if (this.#userWaitCount === 0) this.#acquireIdleMemoryTrimLease();
 			this.#resumeComputerTurn();
 		}
 	}
@@ -1613,7 +1613,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
-			this.#acquireIdleMemoryTrimLease();
+			if (this.#userWaitCount === 0) this.#acquireIdleMemoryTrimLease();
 			this.#beginComputerTurn();
 		}
 		return this.#inFlightEpoch;
@@ -1666,6 +1666,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
 		if (this.#userWaitCount++ === 0) {
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
+			// An open `ask` / approval dialog parks the turn on user input; release
+			// the idle memory trim lease so quiet-window GC and catalog eviction
+			// reclaim transient turn heap while awaiting the human's decision.
+			this.#releaseIdleMemoryTrimLease();
 			this.#endComputerTurn();
 		}
 		const releaseUserHold = this.#agentId
@@ -1676,6 +1680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			releaseUserHold?.();
 			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
+				if (!this.agent.paused) this.#acquireIdleMemoryTrimLease();
 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
 				else this.#resumeComputerTurn();
 			}
@@ -3291,6 +3296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#revalidateFallbackChainsAfterModelDiscovery();
 		if (config.rebindModelAfterDiscovery) void this.#rebindActiveModelAfterModelDiscovery();
 		void this.#surfaceModelRegistryWarningsAfterDiscovery();
+		void this.#trimIdleMemoryAfterModelDiscovery();
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
@@ -16760,6 +16766,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#recovery.revalidateRetryFallbackChainsAfterDiscovery()) {
 			this.#emit({ type: "config_warnings_changed" });
 		}
+	}
+
+	async #trimIdleMemoryAfterModelDiscovery(): Promise<void> {
+		if (this.#isDisposed || typeof this.#modelRegistry.awaitInitialBackgroundRefresh !== "function") return;
+		try {
+			await this.#modelRegistry.awaitInitialBackgroundRefresh(this.#modelDiscoveryAbortController.signal);
+		} catch {
+			return;
+		}
+		if (this.#isDisposed) return;
+		scheduleIdleMemoryTrim();
 	}
 
 	/**

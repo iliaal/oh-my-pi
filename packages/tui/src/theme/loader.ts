@@ -5,7 +5,7 @@ import { getCustomThemesDir } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { detectColorMode, isLightSurface, mixThemeColors, resolveThemeColors, resolveVarRefs } from "./color";
 import darkThemeJson from "./dark.json" with { type: "json" };
-import defaultThemes from "./defaults.json" with { type: "json" };
+import defaultThemesAsset from "./defaults.json" with { type: "file" };
 import lightThemeJson from "./light.json" with { type: "json" };
 import type { ColorMode, ThemeBg, ThemeColor, ThemeJson } from "./schema";
 import { normalizeSpinnerFramesOverride, type SymbolPreset } from "./symbols";
@@ -15,14 +15,42 @@ import { Theme } from "./theme-class";
 // Theme Loading
 // ============================================================================
 
-const BUILTIN_THEMES: Record<string, ThemeJson> = {
-	dark: darkThemeJson as ThemeJson,
-	light: lightThemeJson as ThemeJson,
-	...(defaultThemes as Record<string, ThemeJson>),
-};
+let builtinThemesCache: Record<string, ThemeJson> | undefined;
+
+function loadDefaultThemes(): Record<string, ThemeJson> {
+	const asset: unknown = defaultThemesAsset;
+	if (typeof asset === "string") {
+		const resolved = path.isAbsolute(asset) ? asset : path.resolve(import.meta.dir, asset);
+		const raw = resolved.endsWith(".zst")
+			? Bun.zstdDecompressSync(fs.readFileSync(resolved)).toString("utf8")
+			: fs.readFileSync(resolved, "utf8");
+		return JSON.parse(raw) as Record<string, ThemeJson>;
+	}
+	return asset as Record<string, ThemeJson>;
+}
 
 export function getBuiltinThemes(): Record<string, ThemeJson> {
-	return BUILTIN_THEMES;
+	if (!builtinThemesCache) {
+		builtinThemesCache = {
+			...loadDefaultThemes(),
+			dark: darkThemeJson as ThemeJson,
+			light: lightThemeJson as ThemeJson,
+		};
+	}
+	return builtinThemesCache;
+}
+
+/** Return one built-in theme by name without loading `defaults.json` for `dark`/`light`. */
+export function getBuiltinTheme(name: string): ThemeJson | undefined {
+	if (name === "dark") return darkThemeJson as ThemeJson;
+	if (name === "light") return lightThemeJson as ThemeJson;
+	const builtins = getBuiltinThemes();
+	return Object.hasOwn(builtins, name) ? builtins[name] : undefined;
+}
+
+/** Release the lazily-parsed `defaults.json` theme map when the runtime goes idle. */
+export function clearBuiltinThemesIdleCache(): void {
+	builtinThemesCache = undefined;
 }
 
 export async function getAvailableThemes(): Promise<string[]> {
@@ -107,9 +135,9 @@ function parseThemeJson(name: string, content: string): ThemeJson {
 }
 
 export async function loadThemeJson(name: string): Promise<ThemeJson> {
-	const builtinThemes = getBuiltinThemes();
-	if (name in builtinThemes) {
-		return builtinThemes[name];
+	const builtin = getBuiltinTheme(name);
+	if (builtin) {
+		return builtin;
 	}
 	const customThemesDir = getCustomThemesDir();
 	const themePath = path.join(customThemesDir, `${name}.json`);
@@ -123,9 +151,9 @@ export async function loadThemeJson(name: string): Promise<ThemeJson> {
 
 /** Load a theme definition synchronously for the first terminal frame. */
 export function loadThemeJsonSync(name: string): ThemeJson {
-	const builtinThemes = getBuiltinThemes();
-	if (name in builtinThemes) {
-		return builtinThemes[name];
+	const builtin = getBuiltinTheme(name);
+	if (builtin) {
+		return builtin;
 	}
 	const themePath = path.join(getCustomThemesDir(), `${name}.json`);
 	try {
