@@ -1,7 +1,5 @@
 import { clearCatalogIdleCaches } from "@oh-my-pi/pi-catalog/idle-cache";
-import { clearBuiltinThemesIdleCache } from "@oh-my-pi/pi-tui/theme/loader";
-import { clearHighlightCache } from "@oh-my-pi/pi-tui/theme/tui-adapters";
-import { clearVisibleWidthCache } from "@oh-my-pi/pi-tui/utils";
+import { clearHighlightCache } from "@oh-my-pi/pi-tui/text/highlight";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils";
 import { releaseIdleModelRegistrySnapshots } from "../config/model-registry";
 
@@ -25,8 +23,6 @@ export interface IdleMemoryTrimmerOptions {
  */
 export function trimRuntimeIdleMemory(): void {
 	clearHighlightCache();
-	clearVisibleWidthCache();
-	clearBuiltinThemesIdleCache();
 	releaseIdleModelRegistrySnapshots();
 	clearCatalogIdleCaches();
 	if (typeof Bun === "undefined") return;

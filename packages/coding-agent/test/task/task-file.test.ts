@@ -17,7 +17,11 @@ import type { TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculati
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
-import { type AgentProgress, isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import {
+	type AgentProgress,
+	isTaskToolDetails,
+	type TaskToolDetails,
+} from "@oh-my-pi/pi-coding-agent/task/task-details";
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.find(part => part.type === "text")?.text ?? "";

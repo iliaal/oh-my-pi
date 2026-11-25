@@ -56,7 +56,7 @@ function startupMarker(text) {
 	}
 }
 
-function getNativesDir() {
+export function getNativesDir() {
 	// Match pi-utils directory overrides without depending on pi-utils.
 	const override = process.env.PI_NATIVES_DIR?.trim();
 	if (override) {
@@ -630,12 +630,26 @@ function publishEmbeddedAddonFile(targetPath, content, file) {
 	}
 }
 
+/**
+ * Refreshes `targetDir`'s activity time before probing, so a concurrently
+ * starting newer build's `cleanupStaleNativeVersions` spares it until this
+ * process loads the addon. A directory this process cannot create or touch
+ * (read-only mount, another owner) is fatal only when a file must be written:
+ * an addon already at its build's hash path is used as-is.
+ */
 export function extractEmbeddedAddons({ files, targetDir }) {
 	const targetPaths = files.map(file => embeddedAddonPath(targetDir, file));
+	let prepareError = null;
+	try {
+		prepareNativeVersionDir(targetDir);
+	} catch (err) {
+		prepareError = err;
+	}
 	const writtenPaths = [];
 	for (const [index, file] of files.entries()) {
 		const targetPath = targetPaths[index];
 		if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") continue;
+		if (prepareError) throw prepareError;
 		const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
 		if (content.length !== file.size) {
 			throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
@@ -703,44 +717,10 @@ function embeddedProbeFiles(ctx) {
 function maybeExtractEmbeddedAddon(ctx, errors, file = selectEmbeddedAddonFile(ctx.selectedVariant)) {
 	if (!hasMatchingEmbeddedAddon(ctx) || !file) return null;
 
-	let targetPath;
-	try {
-		targetPath = embeddedAddonPath(ctx.versionedDir, file);
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		errors.push(`embedded addon manifest (${String(file.filename)}): ${message}`);
-		return null;
-	}
-
-	// If this immutable addon is already published on disk, keep it usable even
-	// when `versionedDir` is read-only and refreshing its mtime fails.
-	try {
-		if (inspectPublishedEmbeddedAddon(targetPath, file) === "current") {
-			try {
-				prepareNativeVersionDir(ctx.versionedDir);
-			} catch {
-				// Best-effort mtime refresh only.
-			}
-			return targetPath;
-		}
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		errors.push(`embedded addon stat (${file.filename}): ${message}`);
-		return null;
-	}
-
 	startupMarker("native:extractEmbeddedAddon:start");
 	try {
-		prepareNativeVersionDir(ctx.versionedDir);
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		errors.push(`embedded addon dir: ${message}`);
-		return null;
-	}
-
-	try {
 		extractEmbeddedAddons({ files: [file], targetDir: ctx.versionedDir });
-		return targetPath;
+		return embeddedAddonPath(ctx.versionedDir, file);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		errors.push(`embedded addon extraction (${file.filename}): ${message}`);

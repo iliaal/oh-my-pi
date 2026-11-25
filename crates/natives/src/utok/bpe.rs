@@ -547,23 +547,6 @@ pub(crate) fn next_u16_boundary(units: &[u16], pos: usize) -> usize {
 	}
 }
 
-/// Step `pos` backward by one UTF-16 scalar boundary (2 units for a valid
-/// surrogate pair, 1 unit otherwise), clamped to `0`.
-#[inline]
-pub(crate) fn prev_u16_boundary(units: &[u16], pos: usize) -> usize {
-	if pos == 0 {
-		return 0;
-	}
-	if pos >= 2
-		&& (0xdc00..=0xdfff).contains(&units[pos - 1])
-		&& (0xd800..=0xdbff).contains(&units[pos - 2])
-	{
-		pos - 2
-	} else {
-		pos - 1
-	}
-}
-
 /// Codepoint lookahead past a binary-search lower bound to catch non-monotonic
 /// whole-word or BPE merge dips (e.g. `"SELE"`=2 vs `"SELECT"`=1).
 const NON_MONOTONIC_LOOKAHEAD: usize = 64;
@@ -758,6 +741,23 @@ pub(crate) fn truncate_piecewise(
 		return candidate;
 	}
 	bisect_u16(enc, units, max_tokens, candidate)
+}
+
+/// Step `pos` backward by one UTF-16 scalar boundary (2 units for a valid
+/// surrogate pair, 1 unit otherwise), clamped to `0`.
+#[inline]
+pub(crate) fn prev_u16_boundary(units: &[u16], pos: usize) -> usize {
+	if pos == 0 {
+		return 0;
+	}
+	if pos >= 2
+		&& (0xdc00..=0xdfff).contains(&units[pos - 1])
+		&& (0xd800..=0xdbff).contains(&units[pos - 2])
+	{
+		pos - 2
+	} else {
+		pos - 1
+	}
 }
 
 /// Normalize/transcode as required, split with `splitter`, and feed each

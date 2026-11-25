@@ -81,6 +81,7 @@ export interface NativeLoaderContext {
 }
 
 export function initLoaderContext(overrides?: InitLoaderContextOverrides): NativeLoaderContext;
+export function getNativesDir(): string;
 
 export interface CleanupStaleNativeVersionsInput {
 	nativesDir: string;
@@ -99,7 +100,10 @@ export interface ExtractEmbeddedAddonsInput {
 /** Content-addressed cache filename for an embedded addon entry (`<stem>.<sha256[0..16]>.node` when `sha256` is set). */
 export function embeddedAddonTargetFilename(file: Pick<EmbeddedAddonFile, "filename" | "sha256">): string;
 
-/** Decompress every manifest addon missing or wrong-sized in `targetDir`; returns the paths written. */
+/**
+ * Decompress each manifest addon to its manifest cache path unless that build is already there; returns the paths written.
+ * Creates and touches `targetDir` first; failing that (read-only or foreign-owned directory) throws only if an addon is missing.
+ */
 export function extractEmbeddedAddons(input: ExtractEmbeddedAddonsInput): string[];
 
 /** Cache path for SHA-256, xxHash-only, or legacy embedded manifests. */

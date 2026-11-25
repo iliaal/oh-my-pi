@@ -1,18 +1,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ExtensionContext, ExtensionFactory } from "../extensibility/extensions";
+import { shouldShowDashboard } from "../ui/apps/autoresearch/model";
 import commandResumeTemplate from "./command-resume.md" with { type: "text" };
-import type {
-	AutoresearchDashboardHost,
-	AutoresearchDashboardRuntime,
-	DashboardController,
-} from "@oh-my-pi/pi-tui/apps/autoresearch-dashboard";
-import { currentResults, findBaselineMetric, findBaselineRunNumber } from "@oh-my-pi/pi-tui/apps/autoresearch-data";
+import type * as Dashboard from "./dashboard";
+import { currentResults, findBaselineMetric, findBaselineRunNumber } from "./results-data";
 import { ensureAutoresearchBranch } from "./git";
-import { formatNum } from "@oh-my-pi/pi-tui/tools/autoresearch";
+import { formatNum } from "./tool-details";
 import promptTemplate from "./prompt.md" with { type: "text" };
 import setupPromptTemplate from "./prompt-setup.md" with { type: "text" };
 import resumeMessageTemplate from "./resume-message.md" with { type: "text" };
@@ -29,86 +26,37 @@ import { createLogExperimentTool } from "./tools/log-experiment";
 import { createRunExperimentTool } from "./tools/run-experiment";
 import { createUpdateNotesTool } from "./tools/update-notes";
 import type { AutoresearchRuntime, PendingRunSummary } from "./types";
-import type { ExperimentResult } from "@oh-my-pi/pi-tui/tools/autoresearch";
+import type { ExperimentResult } from "./tool-details";
 
 const EXPERIMENT_TOOL_NAMES = ["init_experiment", "run_experiment", "log_experiment", "update_notes"];
 
-const loadAutoresearchDashboard = () => import("@oh-my-pi/pi-tui/apps/autoresearch-dashboard");
-
-function createLazyDashboardController(): DashboardController {
-	let inner: DashboardController | undefined;
-	let loading: Promise<DashboardController> | undefined;
-	let pendingWidget: { ctx: AutoresearchDashboardHost; runtime: AutoresearchDashboardRuntime } | undefined;
-	let clearedEpoch = 0;
-
-	const ensureInner = (): Promise<DashboardController> => {
-		if (inner) return Promise.resolve(inner);
-		loading ??= loadAutoresearchDashboard()
-			.then(mod => {
-				inner = mod.createDashboardController();
-				return inner;
-			})
-			.catch(error => {
-				loading = undefined;
-				throw error;
-			});
-		return loading;
-	};
-
-	return {
-		clear(ctx): void {
-			clearedEpoch++;
-			pendingWidget = undefined;
-			if (inner) {
-				inner.clear(ctx);
-			} else if (ctx.hasUI) {
-				ctx.ui.setWidget("autoresearch", undefined);
-			}
-		},
-		requestRender(): void {
-			inner?.requestRender();
-		},
-		async showOverlay(ctx, runtime): Promise<void> {
-			const epoch = clearedEpoch;
-			const controller = await ensureInner();
-			if (epoch !== clearedEpoch) return;
-			return controller.showOverlay(ctx, runtime);
-		},
-		updateWidget(ctx, runtime): void {
-			if (inner) {
-				inner.updateWidget(ctx, runtime);
-				return;
-			}
-			const hasActivity =
-				runtime.autoresearchMode ||
-				runtime.state.results.length > 0 ||
-				runtime.runningExperiment !== null ||
-				runtime.lastRunSummary !== null;
-			if (!hasActivity) {
-				pendingWidget = undefined;
-				if (ctx.hasUI) ctx.ui.setWidget("autoresearch", undefined);
-				return;
-			}
-			const epoch = clearedEpoch;
-			pendingWidget = { ctx, runtime };
-			void ensureInner()
-				.then(controller => {
-					const latest = pendingWidget;
-					if (!latest || epoch !== clearedEpoch) return;
-					pendingWidget = undefined;
-					controller.updateWidget(latest.ctx, latest.runtime);
-				})
-				.catch(error => {
-					if (epoch === clearedEpoch) pendingWidget = undefined;
-					logger.warn("Failed to load autoresearch dashboard", { error: String(error) });
-				});
-		},
-	};
-}
-
 export const createAutoresearchExtension: ExtensionFactory = api => {
 	const runtimeStore = createRuntimeStore();
-	const dashboard = createLazyDashboardController();
+	let active: Dashboard.DashboardController | undefined;
+	const getDashboard = (): Dashboard.DashboardController => {
+		if (!active) {
+			const { createDashboardController }: typeof Dashboard = require("./dashboard");
+			active = createDashboardController();
+		}
+		return active;
+	};
+	const dashboard: Dashboard.DashboardController = {
+		clear(ctx) {
+			if (active) active.clear(ctx);
+			else if (ctx.hasUI) ctx.ui.setWidget("autoresearch", undefined);
+		},
+		requestRender() {
+			active?.requestRender();
+		},
+		async showOverlay(ctx, runtime) {
+			if (ctx.hasUI && shouldShowDashboard(runtime)) await getDashboard().showOverlay(ctx, runtime);
+		},
+		updateWidget(ctx, runtime) {
+			if (!ctx.hasUI) return;
+			if (shouldShowDashboard(runtime)) getDashboard().updateWidget(ctx, runtime);
+			else ctx.ui.setWidget("autoresearch", undefined);
+		},
+	};
 
 	const getSessionKey = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const getRuntime = (ctx: ExtensionContext): AutoresearchRuntime => runtimeStore.ensure(getSessionKey(ctx));
@@ -305,10 +253,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		description: "Toggle autoresearch dashboard",
 		handler(ctx): void {
 			const runtime = getRuntime(ctx);
-			if (runtime.state.results.length === 0 && !runtime.runningExperiment) {
-				ctx.ui.notify("No autoresearch results yet", "info");
-				return;
-			}
+			if (!shouldShowDashboard(runtime)) return;
 			runtime.dashboardExpanded = !runtime.dashboardExpanded;
 			dashboard.updateWidget(ctx, runtime);
 		},

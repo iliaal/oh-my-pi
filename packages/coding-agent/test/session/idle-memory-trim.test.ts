@@ -4,10 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ensureThemeSync, theme } from "@oh-my-pi/pi-tui/theme";
-import { getBuiltinTheme, getBuiltinThemes } from "@oh-my-pi/pi-tui/theme/loader";
-import { highlightCode } from "@oh-my-pi/pi-tui/theme/tui-adapters";
-import { visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -85,39 +83,22 @@ describe("IdleMemoryTrimmer", () => {
 		expect(trims).toBe(1);
 	});
 
-	it("trimRuntimeIdleMemory evicts highlightCache and visibleWidthCache entries", () => {
-		ensureThemeSync();
-		const activeTheme = theme;
+	it("reuses highlighted rows until idle trim evicts them", () => {
+		const activeTheme = loadThemeSync("dark");
 		const code = "const x: number = 42;";
-		const wideText = "日本語テスト";
-		// Start from a known empty state.
-		trimRuntimeIdleMemory();
-
-		const fgSpy = spyOn(activeTheme, "getFgAnsi");
-		const widthSpy = spyOn(Bun, "stringWidth");
+		const style = spyOn(activeTheme, "style");
 		try {
-			const highlighted1 = highlightCode(code, "ts", activeTheme);
-			const width1 = visibleWidth(wideText);
-			const fgCallsAfterMiss = fgSpy.mock.calls.length;
-			const widthCallsAfterMiss = widthSpy.mock.calls.length;
-			expect(fgCallsAfterMiss).toBeGreaterThan(0);
-			expect(widthCallsAfterMiss).toBe(1);
+			const highlighted = highlightCode(code, "ts", activeTheme);
+			expect(style).toHaveBeenCalled();
+			style.mockClear();
+			expect(highlightCode(code, "ts", activeTheme)).toEqual(highlighted);
+			expect(style).not.toHaveBeenCalled();
 
-			// Second call must hit both caches without recomputing theme colors or stringWidth.
-			expect(highlightCode(code, "ts", activeTheme)).toEqual(highlighted1);
-			expect(visibleWidth(wideText)).toBe(width1);
-			expect(fgSpy.mock.calls.length).toBe(fgCallsAfterMiss);
-			expect(widthSpy.mock.calls.length).toBe(widthCallsAfterMiss);
-
-			// Idle trim must evict both caches so the next call misses and recomputes.
 			trimRuntimeIdleMemory();
-			expect(highlightCode(code, "ts", activeTheme)).toEqual(highlighted1);
-			expect(visibleWidth(wideText)).toBe(width1);
-			expect(fgSpy.mock.calls.length).toBeGreaterThan(fgCallsAfterMiss);
-			expect(widthSpy.mock.calls.length).toBe(widthCallsAfterMiss + 1);
+			expect(highlightCode(code, "ts", activeTheme)).toEqual(highlighted);
+			expect(style).toHaveBeenCalled();
 		} finally {
-			fgSpy.mockRestore();
-			widthSpy.mockRestore();
+			style.mockRestore();
 		}
 	});
 
@@ -135,20 +116,8 @@ describe("IdleMemoryTrimmer", () => {
 		expect(after).not.toBe(before);
 	});
 
-	it("trimRuntimeIdleMemory evicts built-in themes and ModelRegistry snapshots and recomposes cleanly", async () => {
+	it("trimRuntimeIdleMemory evicts ModelRegistry snapshots and recomposes cleanly", async () => {
 		trimRuntimeIdleMemory();
-		const readSpy = spyOn(fs, "readFileSync");
-		try {
-			// Cold `dark`/`light` lookups must not touch `defaults.json`.
-			expect(getBuiltinTheme("dark")).toBeDefined();
-			expect(getBuiltinTheme("light")).toBeDefined();
-			expect(readSpy).not.toHaveBeenCalled();
-		} finally {
-			readSpy.mockRestore();
-		}
-
-		const themesBefore = getBuiltinThemes();
-		expect(getBuiltinThemes()).toBe(themesBefore);
 
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
@@ -158,9 +127,6 @@ describe("IdleMemoryTrimmer", () => {
 			expect(registry.getAll()).toBe(allBefore);
 
 			trimRuntimeIdleMemory();
-			const themesAfter = getBuiltinThemes();
-			expect(themesAfter).toEqual(themesBefore);
-			expect(themesAfter).not.toBe(themesBefore);
 
 			const allAfter = registry.getAll();
 			expect(allAfter.length).toBe(allBefore.length);

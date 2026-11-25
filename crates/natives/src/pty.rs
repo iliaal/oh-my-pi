@@ -440,7 +440,7 @@ impl PtySession {
 }
 
 impl PtySession {
-	/// Register the control channel and run `run` on a blocking thread.
+	/// Register the control channel and run `run` on a dedicated thread.
 	fn launch<'env>(
 		&self,
 		env: &'env Env,

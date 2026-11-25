@@ -19,7 +19,7 @@ import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { approvalCacheKeyForPath } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { withToolApprovalScope } from "@oh-my-pi/pi-coding-agent/tools/approval-scope";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 
 describe("taskFile approval binding", () => {
 	let directory: string;
@@ -153,7 +153,7 @@ describe("taskFile approval binding", () => {
 		},
 	);
 
-	it("shows each bound batch target after an inline item", async () => {
+	it.each(["array", "json"] as const)("shows each bound batch target after an inline item (%s)", async shape => {
 		const { safe, taskFile } = await linkedFiles(true);
 		const direct = path.join(directory, "direct.md");
 		await Bun.write(direct, "Direct assignment.");
@@ -163,11 +163,12 @@ describe("taskFile approval binding", () => {
 			return "Approve";
 		});
 
+		const items = [{ task: "Inline assignment." }, { taskFile }, { taskFile: direct }];
 		const result = await wrapper.execute(
 			"batch-target-display",
 			{
 				context: "Complete all assignments.",
-				tasks: [{ task: "Inline assignment." }, { taskFile }, { taskFile: direct }],
+				tasks: shape === "json" ? JSON.stringify(items) : items,
 			},
 			undefined,
 			undefined,

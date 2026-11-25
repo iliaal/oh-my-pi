@@ -6,6 +6,18 @@
 
 - Added `scheduleLong`, a cancellable callback timer for delays past the native timer limit, with an `unref` option ([#17729](https://github.com/can1357/oh-my-pi/pull/17729) by [@iliaal](https://github.com/iliaal))
 
+## [19.2.0] - 2026-11-25
+
+### Fixed
+
+- Fatal interactive errors now display a concise cause and the path to the full log after terminal cleanup, while piped stderr continues to include the stack trace.
+- Fixed HTML parsing so <textarea> and <title> content is treated as text, preserving literal angle-bracket content while still decoding entities.
+- Child processes created by ptree without an explicit environment now inherit the current Bun environment, including values loaded from .env files after startup, on all platforms.
+
+### Removed
+
+- Removed the public getProviderInFlightRoot() API; provider in-flight limits no longer rely on a lease directory.
+
 ## [19.1.0] - 2026-11-21
 
 ### Added

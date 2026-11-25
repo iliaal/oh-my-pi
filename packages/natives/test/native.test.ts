@@ -111,7 +111,7 @@ describe("truncateToTokens", () => {
 	it("returns exact UTF-16 prefix lengths across non-monotonic whole words, Unicode, punctuation, and long CJK runs", () => {
 		// Regression: Jev non-monotonic whole-word match (`SEL`=1, `SELE`=2, `SELECT`=1, `SELECTING`=2).
 		const selectCase = `${"1".repeat(31_999)}SELECTING!`;
-		const selectEnd = truncateToTokens(selectCase, 32_000, Encoding.Jev);
+		const selectEnd = truncateToTokens(selectCase, 32_000);
 		expect(selectEnd).toBe(32_005);
 		expect(selectCase.slice(31_999, selectEnd)).toBe("SELECT");
 		expect(countTokens(selectCase.slice(0, selectEnd), Encoding.Jev)).toBe(32_000);

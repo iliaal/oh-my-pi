@@ -57,8 +57,8 @@ pub enum Encoding {
 }
 
 impl Encoding {
-	fn utok(encoding: Option<Self>) -> utok::Encoding {
-		match encoding.unwrap_or(Self::O200kBase) {
+	const fn utok(self) -> utok::Encoding {
+		match self {
 			Self::O200kBase => utok::Encoding::O200kBase,
 			Self::Cl100kBase => utok::Encoding::Cl100kBase,
 			Self::ClaudeV3 => utok::Encoding::ClaudeV3,
@@ -91,7 +91,7 @@ pub fn count_tokens(
 	#[napi(ts_arg_type = "string | string[]")] input: Either<JsString, Array>,
 	encoding: Option<Encoding>,
 ) -> napi::Result<u32> {
-	let enc = Encoding::utok(encoding);
+	let enc = encoding.unwrap_or(Encoding::O200kBase).utok();
 	match input {
 		Either::A(text) => Ok(enc.count(&*js::utf16(text)?)),
 		Either::B(array) => {
@@ -126,7 +126,8 @@ pub fn count_tokens(
 }
 
 /// UTF-16 code-unit length of the longest prefix of `input` whose token count
-/// is at most `max_tokens`, never ending on half a surrogate pair.
+/// is at most `max_tokens`, never ending on half a surrogate pair. Defaults to
+/// Jev.
 ///
 /// Slice the original JS string with `input.slice(0, len)` (or keep `input`
 /// unchanged when `len === input.length`). Replaces multi-crossing JS binary
@@ -137,7 +138,7 @@ pub fn truncate_to_tokens(
 	max_tokens: u32,
 	encoding: Option<Encoding>,
 ) -> napi::Result<u32> {
-	let enc = Encoding::utok(encoding);
+	let enc = encoding.unwrap_or(Encoding::Jev).utok();
 	let units = js::utf16(input)?;
 	let len = enc.truncate_u16(&units, max_tokens);
 	u32::try_from(len).map_err(|_| napi::Error::from_reason("truncated string length exceeds u32"))

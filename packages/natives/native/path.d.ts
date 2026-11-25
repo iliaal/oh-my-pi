@@ -1,3 +1,5 @@
+export { getNativesDir } from "./loader-state.js";
+
 /** Expand Windows 8.3 components without resolving symlinks or junctions. Load the addon only on Windows. */
 export declare function expandWindowsLongPath(path: string): string;
 

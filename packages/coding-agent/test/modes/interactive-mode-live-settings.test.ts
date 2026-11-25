@@ -8,8 +8,15 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as theme from "@oh-my-pi/pi-tui/theme";
+import {
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+	type SubagentProgressPayload,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import * as themeService from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 
 import {
 	cfgStatusLineContextLine,
@@ -23,10 +30,12 @@ describe("InteractiveMode live settings", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
+	let events: EventBus;
 	let reportGlyphProtocol: (supported: boolean) => void;
+	let term: ModeTerminal;
 
 	beforeAll(async () => {
-		await theme.initTheme();
+		themeService.initTheme();
 	});
 
 	beforeEach(async () => {
@@ -47,20 +56,37 @@ describe("InteractiveMode live settings", () => {
 			settings,
 			modelRegistry,
 		});
-		mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.ui.terminal, "onGlyphProtocolReport").mockImplementation(callback => {
-			reportGlyphProtocol = callback;
+		// The terminal's Glyph Protocol reply arrives as a driver capability change.
+		term = createModeTerminal();
+		await term.start();
+		const driver = term.frame.shell.host!.driver;
+		const identity = driver.identity;
+		let glyphs = false;
+		Object.defineProperty(driver, "identity", { configurable: true, get: () => ({ ...identity, glyphs }) });
+		const listeners: (() => void)[] = [];
+		vi.spyOn(driver, "onCapabilities").mockImplementation(listener => {
+			const notify = () => listener(driver.capabilities);
+			listeners.push(notify);
+			return () => listeners.splice(listeners.indexOf(notify), 1);
 		});
+		reportGlyphProtocol = supported => {
+			glyphs = supported;
+			for (const notify of listeners) notify();
+		};
+		events = new EventBus();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, events, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 	});
 
 	afterEach(async () => {
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
 		await session?.dispose();
 		authStorage?.close();
 		tempDir?.removeSync();
 		resetSettingsForTest();
-		await theme.setSymbolPreset("unicode");
+		await themeService.setSymbolPreset("unicode");
 		vi.restoreAllMocks();
 	});
 
@@ -70,7 +96,7 @@ describe("InteractiveMode live settings", () => {
 		cfgHideThinkingBlock.set(session.settings, true);
 		await Promise.resolve();
 
-		const effective = mode.statusLine.getEffectiveSettingsForTest();
+		const effective = mode.statusLine.settings();
 		expect(effective.leftSegments).toEqual(["time", "model"]);
 		expect(effective.contextLine).toBe("off");
 		expect(mode.hideThinkingBlock).toBe(true);
@@ -100,17 +126,53 @@ describe("InteractiveMode live settings", () => {
 		}
 	});
 
+	it("repaints the status-line cost when a subagent's displayed task stays the same", async () => {
+		cfgStatusLineLeftSegments.set(session.settings, ["cost"]);
+		const registry = AgentRegistry.global();
+		const id = "CostReviewer";
+		registry.register({ id, displayName: id, kind: "sub", session: null, status: "running" });
+		try {
+			for (const cost of [0.25, 0.5]) {
+				events.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+					index: 0,
+					agent: "task",
+					agentSource: "bundled",
+					task: "Review",
+					detached: true,
+					progress: {
+						index: 0,
+						id,
+						agent: "task",
+						agentSource: "bundled",
+						status: "running",
+						task: "Review",
+						recentTools: [],
+						recentOutput: [],
+						toolCount: 0,
+						requests: 1,
+						tokens: 100,
+						cost,
+						durationMs: 100,
+					},
+				} satisfies SubagentProgressPayload);
+				await term.waitFor(rows => rows.some(row => row.includes(`(+${cost.toFixed(2)})`)));
+			}
+		} finally {
+			registry.unregister(id);
+		}
+	});
+
 	it("keeps an explicitly configured unicode status bar after Glyph Protocol confirmation", async () => {
 		cfgSymbolPreset.set(session.settings, "unicode");
-		await theme.setSymbolPreset("unicode");
+		await themeService.setSymbolPreset("unicode");
 		reportGlyphProtocol(true);
-		expect(theme.getSymbolPresetOverride()).toBe("unicode");
-		expect(theme.theme.getSymbolPreset()).toBe("unicode");
+		expect(themeService.getThemePreferences().symbolPreset).toBe("unicode");
+		expect(currentTheme().symbols.preset).toBe("unicode");
 	});
 
 	it("upgrades an unconfigured unicode status bar after Glyph Protocol confirmation", async () => {
-		await theme.setSymbolPreset("unicode");
+		await themeService.setSymbolPreset("unicode");
 		reportGlyphProtocol(true);
-		expect(theme.getSymbolPresetOverride()).toBe("nerd");
+		expect(themeService.getThemePreferences().symbolPreset).toBe("nerd");
 	});
 });

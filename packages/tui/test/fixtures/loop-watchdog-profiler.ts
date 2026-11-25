@@ -1,5 +1,5 @@
 import { samplingProfilerStackTraces } from "bun:jsc";
-import { LoopWatchdog } from "@oh-my-pi/pi-tui/loop-watchdog";
+import { LoopWatchdog } from "@oh-my-pi/pi-tui/diag/loop-watchdog";
 import { logger } from "@oh-my-pi/pi-utils";
 
 function blockLoopInSamplerProbe(ms: number): number {

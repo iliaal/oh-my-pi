@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import binjaWorkerPath from "../binja/worker.py" with { type: "file" };
 import ghidraWorkerPath from "../ghidra/worker.py" with { type: "file" };
 import idaWorkerPath from "../ida/worker.py" with { type: "file" };

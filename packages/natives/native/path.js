@@ -1,5 +1,7 @@
 import { loadNative, missingNativeExportMessage } from "./loader-state.js";
 
+export { getNativesDir } from "./loader-state.js";
+
 let bindings;
 
 /** Load the addon once; an addon built before these helpers existed fails with rebuild guidance. */
