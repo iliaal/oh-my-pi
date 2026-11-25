@@ -3,10 +3,11 @@
  * spawn list of its args, the display order of agents, each result's
  * outcome, the run tally, a reviewer's verdict. Plain data, no styling.
  */
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { repairDoubleEncodedJsonString, repairTaskParams } from "../../../task/repair-args";
-import { flattenLine, shortenPath } from "../../../utils/render-utils";
+import { shortenPath } from "../../../utils/render-utils";
 import {
 	type AgentProgress,
 	type FindingDetails,
