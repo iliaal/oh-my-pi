@@ -5,8 +5,8 @@
  * per-provider model-manager factories; the generator bundles seed rows per
  * each entry's `bundle` policy.
  */
-import { getCompiledRules } from "./rules-loader";
 import type { Api, ModelSpec } from "../types";
+import { getCompiledRules } from "./rules-loader";
 import type { CompiledProvider } from "./types";
 
 const EMPTY: readonly ModelSpec<Api>[] = [];
@@ -19,6 +19,20 @@ export function providerEntries(): Readonly<Record<string, CompiledProvider>> {
 /** One provider's catalog entry, or `undefined` for ids without one. */
 export function providerEntry(provider: string): CompiledProvider | undefined {
 	return getCompiledRules().providers[provider];
+}
+
+/**
+ * The provider's own managed API base URL when its compiled entry declares
+ * one (`base-url` node in `providers/<id>.kdl`). Consumers that honor the
+ * declared override env resolve it against {@link providerBaseUrlEnv}.
+ */
+export function providerBaseUrl(provider: string): string | undefined {
+	return providerEntry(provider)?.baseUrl;
+}
+
+/** The override env var declared on a provider's `base-url` node, if any. */
+export function providerBaseUrlEnv(provider: string): string | undefined {
+	return providerEntry(provider)?.baseUrlEnv;
 }
 
 /**

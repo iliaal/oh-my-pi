@@ -1,25 +1,21 @@
 import * as path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	callPythonTool,
 	describePythonTools,
 	disposeAllKernelSessions,
 	executePython,
 	type PythonExecutorOptions,
-	shadowPlanPythonIfPresent,
-	snapshotPythonNamespaceIfPresent,
+	type PythonToolRequest,
 } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type {
 	KernelExecuteResult,
 	KernelShutdownResult,
 	PythonKernel as PythonKernelInstance,
-	PythonShadowPlan,
-	PythonShadowSnapshot,
 } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
-import { EvalShadowCellSession } from "@oh-my-pi/pi-coding-agent/eval/speculation/cell-session";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { gateShutdown } from "../helpers/kernel-shutdown-gate";
@@ -47,8 +43,6 @@ class FakeKernel {
 	timedOutProbes = 0;
 	describeCalls = 0;
 	execute = vi.fn(async () => OK_RESULT);
-	snapshotUserNamespace = vi.fn(async (): Promise<PythonShadowSnapshot | null> => null);
-	shadowPlan = vi.fn(async (): Promise<PythonShadowPlan | null> => null);
 	shutdown = vi.fn(async (): Promise<KernelShutdownResult> => {
 		this.alive = false;
 		this.#death.resolve();
@@ -65,7 +59,7 @@ class FakeKernel {
 		return this.#death.promise;
 	}
 
-	async invokeTool(): Promise<KernelExecuteResult> {
+	async invokeTool(_request: PythonToolRequest): Promise<KernelExecuteResult> {
 		this.describeCalls += 1;
 		if (this.timedOutProbes > 0) {
 			this.timedOutProbes -= 1;
@@ -141,14 +135,16 @@ describe("python idle kernel shutdown guard", () => {
 		const restarted = await executePython("print(x)", options);
 		expect(restarted.output).toContain("was shut down after being idle");
 		expect(restarted.output).toContain("python.kernelIdleShutdownSeconds");
-		expect(restarted.output).not.toContain("kernel is dead");
-		expect((await executePython("x = 2", options)).output).not.toContain("Kernel restarted:");
+		expect(restarted.output).not.toContain("[Python kernel restarted; earlier state gone]");
+		const retained = await executePython("x = 2", options);
+		expect(retained.output).not.toContain("earlier state gone");
+		expect(retained.output).not.toContain("python.kernelIdleShutdownSeconds");
 
 		replacement.alive = false;
 		const afterCrash = new FakeKernel("py-after-crash");
 		vi.spyOn(PythonKernel, "start").mockResolvedValue(afterCrash as unknown as PythonKernelInstance);
 		const crashed = await executePython("print(x)", options);
-		expect(crashed.output).toContain("Python kernel is dead");
+		expect(crashed.output).toContain("[Python kernel restarted; earlier state gone]");
 		expect(crashed.output).not.toContain("python.kernelIdleShutdownSeconds");
 	});
 
@@ -232,104 +228,45 @@ describe("python idle kernel shutdown guard", () => {
 		}
 	});
 
-	it("invalidates a streamed plan when the configured interpreter's namespace changes", async () => {
+	it("keeps the explicit-interpreter kernel alive during a tool call and reaps it once the tool is gone", async () => {
 		const registry = new AgentRegistry();
-		const kernel = new FakeKernel("py-streamed-interpreter");
-		const session: ToolSession = {
-			...toolSession(CWD, registry),
-			settings: Settings.isolated({ "python.interpreter": kernel.pythonPath }),
-		};
-		let snapshot = { revision: 1, digest: "before", values: { x: 1 } };
-		kernel.shadowPlan.mockImplementation(async () => ({ snapshot, operations: [] }));
-		kernel.snapshotUserNamespace.mockImplementation(async () => snapshot);
-		await runRetainedCell(kernel, registry, {
-			interpreter: kernel.pythonPath,
-			kernelIdleShutdownMs: 0,
-			toolSession: session,
-		});
-		const shadow = new EvalShadowCellSession({
-			coordinator: { maxInFlight: 1, admit: async () => undefined, close() {} },
-			parentToolCallId: "eval-interpreter",
-			session,
-			cwd: CWD,
-			sessionId: "python-idle",
+		const kernel = new FakeKernel("py-held-tool");
+		const finish = Promise.withResolvers<void>();
+		kernel.tools = [{ name: "lookup" }];
+		let entered = false;
+		const invokeTool = kernel.invokeTool.bind(kernel);
+		vi.spyOn(kernel, "invokeTool").mockImplementation(async request => {
+			if (request.op === "describe") return await invokeTool(request);
+			kernel.tools = [];
+			entered = true;
+			await finish.promise;
+			return { ...OK_RESULT, reply: { ok: true, value: request.name } };
 		});
 		try {
-			const args = { language: "py", code: "x" };
-			await shadow.update(
-				{ type: "toolCall", id: "eval-interpreter", name: "eval", arguments: args },
-				JSON.stringify(args),
+			await runRetainedCell(kernel, registry, { interpreter: kernel.pythonPath });
+			const call = callPythonTool(
+				"lookup",
+				{},
+				{
+					cwd: CWD,
+					sessionId: SESSION_ID,
+					interpreter: kernel.pythonPath,
+					toolSession: toolSession(CWD, registry),
+				},
 			);
-			await shadow.finalize({ args });
-			expect(await shadow.verifySnapshotCurrent()).toBe(true);
-			snapshot = { revision: 2, digest: "after", values: { x: 2 } };
-			expect(await shadow.verifySnapshotCurrent()).toBe(false);
+			await Promise.race([
+				waitFor(() => entered, "the tool call did not reach the explicit interpreter", WAIT_MS),
+				call.then(() => {
+					throw new Error("the tool call settled before reaching the explicit interpreter");
+				}),
+			]);
+			await Bun.sleep(IDLE_MS * 5);
+			expect(kernel.alive).toBe(true);
+			finish.resolve();
+			expect(await call).toEqual({ ok: true, value: "lookup" });
+			await waitFor(() => !kernel.alive, "the released kernel was not shut down", WAIT_MS);
 		} finally {
-			await shadow.discard("test complete");
+			finish.resolve();
 		}
 	});
-
-	for (const operation of ["snapshot", "plan"] as const) {
-		it(`returns no ${operation} immediately while an idle shutdown is pending`, async () => {
-			const registry = new AgentRegistry();
-			const kernel = new FakeKernel(`py-reaping-${operation}`);
-			const shutdown = gateShutdown(kernel);
-			try {
-				await runRetainedCell(kernel, registry);
-				await shutdown.started;
-				const options = { cwd: CWD, sessionId: SESSION_ID, code: "x", timeoutMs: 1 };
-				let settled = false;
-				const result = (
-					operation === "snapshot" ? snapshotPythonNamespaceIfPresent(options) : shadowPlanPythonIfPresent(options)
-				).then(value => {
-					settled = true;
-					return value;
-				});
-				await waitFor(() => settled, `${operation} waited for the idle shutdown`, 500);
-				expect(await result).toBeNull();
-				expect(kernel.snapshotUserNamespace).not.toHaveBeenCalled();
-				expect(kernel.shadowPlan).not.toHaveBeenCalled();
-			} finally {
-				shutdown.finish();
-			}
-		});
-
-		it(`holds the explicit-interpreter kernel during a speculative ${operation}`, async () => {
-			const registry = new AgentRegistry();
-			const kernel = new FakeKernel(`py-held-${operation}`);
-			const entered = Promise.withResolvers<void>();
-			const finish = Promise.withResolvers<void>();
-			const snapshot = { revision: 1, digest: "held", values: { x: 1 } };
-			kernel.snapshotUserNamespace.mockImplementation(async () => {
-				entered.resolve();
-				await finish.promise;
-				return snapshot;
-			});
-			kernel.shadowPlan.mockImplementation(async () => {
-				entered.resolve();
-				await finish.promise;
-				return { snapshot, operations: [] };
-			});
-			try {
-				await runRetainedCell(kernel, registry, { interpreter: kernel.pythonPath });
-				const options = { cwd: CWD, sessionId: SESSION_ID, interpreter: kernel.pythonPath, code: "x" };
-				const result =
-					operation === "snapshot"
-						? snapshotPythonNamespaceIfPresent(options)
-						: shadowPlanPythonIfPresent(options);
-				let started = false;
-				void entered.promise.then(() => {
-					started = true;
-				});
-				await waitFor(() => started, `${operation} did not use the configured interpreter`, 500);
-				await Bun.sleep(IDLE_MS * 5);
-				expect(kernel.alive).toBe(true);
-				finish.resolve();
-				expect(await result).not.toBeNull();
-				await waitFor(() => !kernel.alive, "the released kernel was not shut down", WAIT_MS);
-			} finally {
-				finish.resolve();
-			}
-		});
-	}
 });

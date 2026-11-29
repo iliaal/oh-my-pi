@@ -5,6 +5,7 @@ import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { AgentRef, AgentRegistryApi } from "../../registry/agent-registry";
 import type { ArtifactAllocator, OutputArtifactError } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
+import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
 	abortReasonError,
 	buildManagedKernelEnv,
@@ -26,14 +27,12 @@ import type { EvalDisplayOutput, EvalToolDescriptor, EvalToolInvokeResult } from
 import {
 	createKernelSessionRegistry,
 	formatSessionKernelTimeoutAnnotation,
-	formatSessionTimeoutAnnotation,
 	type KernelIdleShutdownDecision,
 	type KernelSession,
 	type KernelSessionRegistryContext,
 	normalizeKernelSessionCwd,
 	requireRemainingKernelTimeoutMs,
 } from "../kernel-session-registry";
-import type { PythonShadowPlan, PythonShadowSnapshot } from "./kernel";
 import {
 	checkPythonKernelAvailability,
 	type KernelExecuteOptions,
@@ -256,7 +255,7 @@ function requireRemainingTimeoutMs(deadlineMs?: number): number | undefined {
 // Result formatting
 // ---------------------------------------------------------------------------
 
-const formatTimeoutAnnotation = formatSessionTimeoutAnnotation;
+const formatTimeoutAnnotation = formatTimeoutNotice;
 
 const formatKernelTimeoutAnnotation = formatSessionKernelTimeoutAnnotation;
 
@@ -652,57 +651,6 @@ export async function disposeKernelSessionsByOwner(ownerId: string, options?: Di
 	await sessionRegistry.disposeByOwner(ownerId, options);
 }
 
-/** Projects against an already-retained, idle Python session without starting a kernel. */
-export async function shadowPlanPythonIfPresent(options: {
-	cwd: string;
-	sessionId: string;
-	interpreter?: string;
-	kernelOwnerId?: string;
-	code: string;
-	timeoutMs?: number;
-}): Promise<PythonShadowPlan | null> {
-	const cwd = normalizeKernelSessionCwd(options.cwd);
-	const identity = {
-		sessionId: options.sessionId,
-		interpreter: options.interpreter,
-		kernelOwnerId: options.kernelOwnerId,
-	};
-	const release = sessionRegistry.tryHoldSession(cwd, identity);
-	if (!release) return null;
-	try {
-		const session = sessionRegistry.getPresentSession(cwd, identity);
-		if (!session?.kernel.isAlive()) return null;
-		return await session.kernel.shadowPlan(options.code, options.timeoutMs);
-	} finally {
-		release();
-	}
-}
-
-/** Captures the current retained-namespace token without planning or starting a kernel. */
-export async function snapshotPythonNamespaceIfPresent(options: {
-	cwd: string;
-	sessionId: string;
-	interpreter?: string;
-	kernelOwnerId?: string;
-	timeoutMs?: number;
-}): Promise<Pick<PythonShadowSnapshot, "revision" | "digest"> | null> {
-	const cwd = normalizeKernelSessionCwd(options.cwd);
-	const identity = {
-		sessionId: options.sessionId,
-		interpreter: options.interpreter,
-		kernelOwnerId: options.kernelOwnerId,
-	};
-	const release = sessionRegistry.tryHoldSession(cwd, identity);
-	if (!release) return null;
-	try {
-		const session = sessionRegistry.getPresentSession(cwd, identity);
-		if (!session?.kernel.isAlive()) return null;
-		return await session.kernel.snapshotUserNamespace(options.timeoutMs);
-	} finally {
-		release();
-	}
-}
-
 export async function executePythonWithKernel(
 	kernel: PythonKernelExecutor,
 	code: string,
@@ -745,7 +693,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 		const request = { signal: executionOptions.signal, deadlineMs };
 		if (isCancellationError(err, PythonExecutionCancelledError, request)) {
 			const timedOut = isTimedOutCancellation(err, PythonExecutionCancelledError, request.signal, deadlineMs);
-			return createCancelledKernelResult(timedOut ? formatTimeoutAnnotation(executionOptions.timeoutMs) : "");
+			return createCancelledKernelResult(timedOut ? `[${formatTimeoutAnnotation(executionOptions.timeoutMs)}]` : "");
 		}
 		throw err;
 	}

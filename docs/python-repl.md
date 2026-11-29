@@ -120,7 +120,7 @@ Unknown magic names raise `NameError: UsageError: ...` inside the cell.
    - Foreground calls through the tool use exclusive scheduling; background cells and kernel-defined tool requests are separate.
    - A dead retained subprocess is replaced before execution.
    - If the subprocess dies during execution, the cell is not replayed because completion is uncertain. The next call starts a fresh kernel.
-   - `python.kernelIdleShutdownSeconds` > 0 shuts a kernel down after that many seconds without a running cell, kernel tool call, or speculative read. Threads, servers, and background tasks started by a completed cell do not count as activity and stop when the kernel shuts down. Keep this setting off (`0`) if you need that work to continue between calls.
+   - `python.kernelIdleShutdownSeconds` > 0 shuts a kernel down after that many seconds without a running cell or kernel tool call. Threads, servers, and background tasks started by a completed cell do not count as activity and stop when the kernel shuts down. Keep this setting off (`0`) if you need that work to continue between calls.
    - After idle shutdown, your next call starts a fresh kernel and reports that `python.kernelIdleShutdownSeconds` caused the restart. Earlier variables, imports, and definitions are gone. A kernel holding `@tool` tools, or whose owning agent has a running subagent, stays alive.
 - `per-call`
    - Spawns a fresh subprocess for each call.
@@ -187,7 +187,7 @@ On abort/timeout:
 
 - The host sends `kill("SIGINT")` to the runner subprocess.
 - The runner's exec-time signal handler raises `KeyboardInterrupt` inside the user code.
-- Result includes `cancelled=true`; a kernel timeout is annotated as `eval cell timed out after <n>s; kernel interrupted but remains running. Reset the kernel via { reset: true } if state appears corrupted.`
+- Result includes `cancelled=true`; a kernel timeout is annotated as `[timed out after <n>s; kernel interrupted, state kept]`, or `[timed out after <n>s; kernel killed, state gone]` when the kernel ignored the interrupt.
 - Between requests the runner installs `SIG_IGN` for SIGINT so a stray cancel does not tear down the kernel.
 
 If the runner does not emit `done` within 5s of the interrupt (`INTERRUPT_ESCALATION_MS` — e.g. stuck in C code holding the GIL), the host shuts the subprocess down (escalating `exit` → `SIGTERM` → `SIGKILL`), the cell is annotated as kernel-killed, and the kernel is recreated on the next call.

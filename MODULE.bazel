@@ -207,7 +207,7 @@ crate.annotation(
     # CMake explicitly installs to lib; the upstream host-Linux lib64 search
     # points at a nonexistent directory even when cross-compiling for macOS.
     patches = ["//bazel/patches:opusic-sys-install-libdir.patch"],
-    version = "0.7.5",
+    version = "0.7.7",
 )
 
 # wasmtime-c-api-impl (tree-sitter's `wasm` feature) runs `cmake -P` to install
@@ -229,17 +229,10 @@ crate.annotation(
     crate = "tree-sitter",
 )
 
-# cargo-bazel omits workspace-local build dependencies from generated registry
-# build scripts; restore nix 0.28's edge to the patched cfg_aliases crate.
-crate.annotation(
-    build_script_deps = ["@@//crates/vendor/cfg_aliases:cfg_aliases"],
-    crate = "nix",
-    version = "0.28.0",
-)
-
-# Same for normal dependencies: grep-printer's edge to the vendored
-# grep-searcher (a workspace member via [patch.crates-io]) is dropped, so its
-# rustc invocation has no `--extern grep_searcher`.
+# cargo-bazel omits workspace-local dependencies from generated registry
+# crates: grep-printer's edge to the vendored grep-searcher (a workspace
+# member via [patch.crates-io]) is dropped, so its rustc invocation has no
+# `--extern grep_searcher`. Restore it.
 crate.annotation(
     crate = "grep-printer",
     deps = ["@@//crates/vendor/grep-searcher:grep-searcher"],
@@ -289,7 +282,7 @@ crate.annotation(crate = "image", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "image-webp", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "fontdue", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "wasmtime", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "wasmtime-cranelift", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "wasmtime-internal-cranelift", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "wasmtime-environ", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "cranelift-codegen", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "cranelift-frontend", rustc_flags = ["-Copt-level=s"])
@@ -307,14 +300,13 @@ crate.annotation(crate = "reis", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "ptts", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "tokenizers", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "webrtc", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "dtls", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "webrtc-ice", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "webrtc-data", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "webrtc-media", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "webrtc-sctp", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "sdp", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "interceptor", rustc_flags = ["-Copt-level=s"])
-crate.annotation(crate = "html-to-markdown-rs", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-dtls", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-ice", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-datachannel", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-media", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-sctp", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-sdp", rustc_flags = ["-Copt-level=s"])
+crate.annotation(crate = "rtc-interceptor", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "html5ever", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "markup5ever", rustc_flags = ["-Copt-level=s"])
 crate.annotation(crate = "icu_collator", rustc_flags = ["-Copt-level=s"])
@@ -390,16 +382,6 @@ crate.annotation(
         "PATH": "$${pwd}/external/+msvc_cc_repository+msvc_cc_arm64/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
     },
     crate = "ring",
-)
-# psm (via wasmtime and stacker) assembles windows-aarch64 from its GAS source
-# off a Windows host, but preprocesses that source only for GNU-style
-# compilers; under clang-cl its GLOBL/FUNCTION macros stay unexpanded. Hand it
-# @msvc_cc_arm64's GNU-driver clang (see the ring note). Absent elsewhere.
-crate.annotation(
-    build_script_env = {
-        "CC_aarch64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc_arm64/bin/clang",
-    },
-    crate = "psm",
 )
 # --- end msvc cross toolchain ---------------------------------------------------
 

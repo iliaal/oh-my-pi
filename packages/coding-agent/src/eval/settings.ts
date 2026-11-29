@@ -124,7 +124,7 @@ export const cfgPythonKernelIdleShutdownSeconds = register({
 		group: "Eval & Runtimes",
 		label: "Python Kernel Idle Shutdown",
 		description:
-			"Seconds without a running cell, tool call, or speculative read before shutdown. Background threads, servers, and tasks do not count as activity and are stopped. The next eval starts a fresh kernel. Kernels holding @tool tools or serving running subagents stay alive. 0 disables.",
+			"Seconds without a running cell or kernel tool call before shutdown. Background threads, servers, and tasks do not count as activity and are stopped. The next eval starts a fresh kernel. Kernels holding @tool tools or serving running subagents stay alive. 0 disables.",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "300", label: "5 minutes" },

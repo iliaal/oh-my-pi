@@ -54,33 +54,47 @@ function resolvePath(filePath: string): string {
 	return path.resolve(filePath);
 }
 
-export async function readFile(filePath: string): Promise<string | null> {
+/** Read discovery files through a cache scoped to one scan. */
+export function createFileReader(): (filePath: string) => Promise<string | null> {
+	const cache = new Map<string, string | null>();
+	return filePath => readFileWithCache(filePath, cache);
+}
+
+/** Read a discovery file through the process-local content cache. */
+export function readFile(filePath: string): Promise<string | null> {
+	return readFileWithCache(filePath, contentCache);
+}
+
+async function readFileWithCache(filePath: string, cache: Map<string, string | null>): Promise<string | null> {
 	const abs = resolvePath(filePath);
-	if (contentCache.has(abs)) {
-		const cached = contentCache.get(abs) ?? null;
-		contentCache.delete(abs);
-		contentCache.set(abs, cached);
+	const sharedCache = cache === contentCache;
+	const cached = cache.get(abs);
+	if (cached !== undefined) {
+		if (sharedCache) {
+			cache.delete(abs);
+			cache.set(abs, cached);
+		}
 		return cached;
 	}
 
+	let content: string | null = null;
 	try {
 		// Gate on the file type first: discovery scans foreign config dirs
-		// (~/.claude, ~/.cursor, project trees), and reading a FIFO/socket/char
+		// (`.claude`, `.codex`, project trees), and reading a FIFO/socket/char
 		// device with `.text()` blocks until EOF — i.e. forever — hanging
 		// startup with zero output. `stat` follows symlinks, so symlinked
 		// context files (CLAUDE.md -> AGENTS.md) still resolve.
 		const stats = await fs.promises.stat(abs);
-		if (!stats.isFile()) {
-			setContentEntry(abs, null);
-			return null;
-		}
-		const content = await Bun.file(abs).text();
-		setContentEntry(abs, content);
-		return content;
+		if (stats.isFile()) content = await Bun.file(abs).text();
 	} catch {
-		setContentEntry(abs, null);
-		return null;
+		// The file can disappear between stat and read.
 	}
+	if (sharedCache) {
+		setContentEntry(abs, content);
+	} else {
+		cache.set(abs, content);
+	}
+	return content;
 }
 
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
