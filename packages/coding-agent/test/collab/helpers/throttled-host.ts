@@ -13,6 +13,8 @@ import { unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { FakeWebSocket, InMemoryRelay } from "./in-memory-relay";
 
+export * from "../../helpers/wait-for";
+
 export const HIGH_WATER_MARK = 64 * 1024;
 
 export interface Snapshot {

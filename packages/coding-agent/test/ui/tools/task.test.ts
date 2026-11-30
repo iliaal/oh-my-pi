@@ -14,7 +14,7 @@ import { noteAgentArrival, resetAgentIdentities } from "../../../src/ui/tools/ag
 import { NestedTaskResults, taskPresenter } from "../../../src/ui/tools/task";
 import { registerSubprocessToolView } from "../../../src/ui/tools/task/subprocess-views";
 import { checkFlowCase, flowCaseFiles, loadFlowCase } from "../transcript/tool-flows";
-import { loadScreenCase, plainToolRows, screenCaseFiles, type ToolScreen, toolScreenSuite } from "./screens";
+import { loadScreenCase, plainToolRows, screenCaseFiles, toolScreenSuite } from "./screens";
 
 /**
  * The fixtures register every agent id they draw, sorted, before any case
@@ -42,13 +42,7 @@ registerSubprocessToolView<{ n: number }>("lint_case", {
 	final: all => all.map(data => `lint final ${data.n}`).join("\n"),
 });
 
-export const taskScreen: ToolScreen = {
-	dir: "tools/task",
-	name: "task",
-	presenter: taskPresenter,
-};
-
-toolScreenSuite(taskScreen);
+toolScreenSuite({ dir: "tools/task", name: "task", presenter: taskPresenter });
 
 test("streamed flat and batch assignments show shortened file paths in terminal and native cards", () => {
 	const env = corpusEnvironment("dark");

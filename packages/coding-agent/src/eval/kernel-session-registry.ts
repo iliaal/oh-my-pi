@@ -114,6 +114,8 @@ export interface KernelSessionRegistry<
 	holdSession(cwd: string, options: TOptions): Promise<() => void>;
 	/** Acquires a hold synchronously, or returns undefined when idle shutdown has already begun. */
 	tryHoldSession(cwd: string, options: TOptions): (() => void) | undefined;
+	/** Live kernels of every session `ownerId` holds. */
+	liveKernelsOwnedBy(ownerId: string): TKernel[];
 }
 
 export function normalizeKernelSessionCwd(cwd: string): string {
@@ -600,6 +602,14 @@ export function createKernelSessionRegistry<
 		return sessions.get(descriptor.buildSessionKey(sessionId, cwd, options.interpreter));
 	}
 
+	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
+		const kernels: TKernel[] = [];
+		for (const session of sessions.values()) {
+			if (session.ownerIds.has(ownerId) && session.kernel.isAlive()) kernels.push(session.kernel);
+		}
+		return kernels;
+	}
+
 	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
@@ -684,6 +694,7 @@ export function createKernelSessionRegistry<
 		disposeAll,
 		disposeByOwner,
 		executeOnSession,
+		liveKernelsOwnedBy,
 		peekLiveKernel,
 		getPresentSession,
 		holdSession,

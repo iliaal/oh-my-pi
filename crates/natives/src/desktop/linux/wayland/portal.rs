@@ -23,13 +23,11 @@ const INPUT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONSENT_MARGIN: Duration =
 	crate::desktop::CLOSE_TIMEOUT.saturating_add(Duration::from_millis(500));
 
-/// Borrow the shared single-worker D-Bus runtime used by xdg-desktop-portal
-/// calls.
+/// Borrow the runtime shared by every xdg-desktop-portal call.
 ///
 /// `ashpd` caches a process-global D-Bus connection whose I/O tasks are bound
-/// to the runtime that first creates it. Reusing [`dbus_rt::runtime`] keeps
-/// that connection alive while sharing the single `pi-dbus-worker` thread with
-/// power and desktop application D-Bus calls.
+/// to the runtime that first creates it. The long-lived shared D-Bus runtime
+/// keeps that connection alive and drives it while portal callers block.
 pub(super) fn portal_runtime() -> CoreResult<&'static Runtime> {
 	dbus_rt::runtime()
 		.map_err(|err| DesktopError::internal(format!("xdg-desktop-portal runtime: {err}")))

@@ -16,6 +16,7 @@ export const REQUIRED_NATIVE_EXPORTS = Object.freeze([
 	"LiveWebRtcPeer",
 	"MacAppearanceObserver",
 	"MacOSFrontApp",
+	"MessageCounter",
 	"NativeOAuthCallback",
 	"PhononTts",
 	"PipeStreams",

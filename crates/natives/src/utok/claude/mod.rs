@@ -26,9 +26,8 @@
 //! Nothing in the pipeline materializes decoded characters for valid UTF-8
 //! input: the stream, the vocabulary and the tiling are all byte-level, and
 //! Unicode tables are read only for the non-ASCII, non-ideograph characters
-//! whose class needs them. UTF-16/UTF-32 (and malformed UTF-8) input decodes
-//! permissively into the normalization stream (utf.rs semantics), so valid
-//! text counts flavor-invariantly.
+//! whose class needs them. UTF-16/UTF-32 input decodes into the normalization
+//! stream ([`crate::utok::decode`]), so valid text counts flavor-invariantly.
 //!
 //! Exactness inherited from upstream: 0 mismatches on ~3.4 M recorded
 //! `count_tokens` responses across the v3 and v4.7 corpora. The port is
@@ -49,8 +48,7 @@ use std::{
 use engine::VocabCore;
 use normalize::{FrameParams, nfc_units, raw_head_space_units, stream_norm, trim_end_ws};
 use parking_lot::RwLock;
-
-use crate::utok::utf::Unit;
+use xutf::Unit;
 
 /// One reconstructed tokenizer generation.
 ///
@@ -231,8 +229,8 @@ fn content_token_count_with<U: Unit>(core: &VocabCore, units: &[U], family: Fami
 /// Token count of `units` (any UTF flavor) as message *content*: the
 /// min-cost tiling of the marked stream, without the fixed per-message
 /// frame. This is the right quantity for budget estimates that sum
-/// fragments. Valid text counts flavor-invariantly; malformed units decode
-/// permissively as U+FFFD (utf.rs semantics).
+/// fragments. Valid text counts flavor-invariantly; lone surrogates decode as
+/// U+FFFD ([`crate::utok::decode`]).
 pub fn content_token_count<U: Unit>(units: &[U], family: Family) -> u32 {
 	let core = family.core();
 	content_token_count_with(&core, units, family)

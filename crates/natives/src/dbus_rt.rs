@@ -8,6 +8,9 @@
 //! query. Driving async `zbus::Connection` and `ashpd` calls through this
 //! shared 1-worker runtime keeps D-Bus background I/O tasks alive across calls
 //! while capping the pool to a single worker thread.
+//! `atspi` also enables `zbus/async-io`, so zbus picks Tokio only when a Tokio
+//! handle is current. Build and call zbus connections inside [`run`] or this
+//! runtime's `block_on`.
 
 use std::{future::Future, sync::LazyLock, time::Duration};
 
@@ -38,7 +41,7 @@ pub(crate) fn runtime() -> Result<&'static Runtime, &'static str> {
 /// Safe to invoke from non-Tokio threads as well as inside an active Tokio
 /// runtime (uses `block_in_place` on multi-thread runtimes and a bounded
 /// scoped helper thread on current-thread runtimes to avoid nesting panics).
-pub(crate) fn block_on<F>(future: F) -> Result<F::Output, &'static str>
+fn block_on<F>(future: F) -> Result<F::Output, &'static str>
 where
 	F: Future + Send,
 	F::Output: Send,
@@ -58,6 +61,13 @@ where
 		}),
 		Err(_) => Ok(rt.block_on(future)),
 	}
+}
+
+pub(crate) fn run<T: Send>(
+	operation: impl Future<Output = zbus::Result<T>> + Send,
+) -> zbus::Result<T> {
+	block_on(operation)
+		.map_err(|error| zbus::Error::Failure(format!("D-Bus runtime unavailable: {error}")))?
 }
 
 #[cfg(test)]
