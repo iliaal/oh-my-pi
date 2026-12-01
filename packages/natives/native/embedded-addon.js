@@ -1,11 +1,8 @@
 // Always null on disk. Standalone binary builds replace this module in memory
-// with the target's manifest and one zstd frame per addon (scripts/embed-native.ts).
-
-/** @typedef {"modern" | "baseline" | "default"} EmbeddedAddonVariant */
+// with the target's manifest and the zstd frame of its one addon (scripts/embed-native.ts).
 
 /**
  * @typedef {Object} EmbeddedAddonFile
- * @property {EmbeddedAddonVariant} variant
  * @property {string} filename
  * @property {number} size Decompressed `.node` size in bytes.
  * @property {string} [sha256] SHA-256 hex digest of the decompressed `.node` bytes.
@@ -17,7 +14,7 @@
  * @typedef {Object} EmbeddedAddon
  * @property {string} platformTag
  * @property {string} version
- * @property {EmbeddedAddonFile[]} files
+ * @property {EmbeddedAddonFile} file
  */
 
 /** @type {EmbeddedAddon|null} */

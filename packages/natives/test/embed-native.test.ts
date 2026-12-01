@@ -8,7 +8,7 @@ import {
 	type EmbeddedAddonFile,
 	embeddedAddonPath,
 	embeddedAddonTargetFilename,
-	extractEmbeddedAddons,
+	extractEmbeddedAddon,
 	pruneStaleEmbeddedAddons,
 } from "../native/loader-state.js";
 import packageJson from "../package.json" with { type: "json" };
@@ -38,24 +38,20 @@ describe("native addon embedding", () => {
 
 	it("embeds identical addon bytes identically", async () => {
 		const stamp = "PI_NATIVES_VERSION_STAMP:18.1.1\0";
-		const modern = "pi_natives.linux-x64-modern.node";
-		const nativeDir = await nativeDirWith({
-			[modern]: `modern ${stamp}`.repeat(64),
-			"pi_natives.linux-x64-baseline.node": `baseline ${stamp}`.repeat(64),
-		});
+		const addon = "pi_natives.linux-x64.node";
+		const nativeDir = await nativeDirWith({ [addon]: `addon ${stamp}`.repeat(64) });
 		const embed = () => embeddedAddonFiles({ platform: "linux", arch: "x64", nativeDir, version: "18.1.1" });
 		const first = await embed();
 		// Distinct mtimes must not leak into the embedded bytes.
-		await fs.utimes(path.join(nativeDir, modern), 1, 1);
+		await fs.utimes(path.join(nativeDir, addon), 1, 1);
 		expect(Object.keys(first).map(key => path.basename(key))).toEqual([
-			"pi_natives.linux-x64-modern.node.zst",
-			"pi_natives.linux-x64-baseline.node.zst",
+			"pi_natives.linux-x64.node.zst",
 			"embedded-addon.js",
 		]);
 		expect(await embed()).toEqual(first);
 	});
 
-	it("emits a manifest whose zstd frames extract to an immutable content-addressed path", async () => {
+	it("emits a manifest whose zstd frame extracts to an immutable content-addressed path", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-embed-"));
 		const nativeDir = path.join(root, "native");
 		const outDir = path.join(root, "out");
@@ -77,22 +73,19 @@ describe("native addon embedding", () => {
 			expect(embeddedAddon.platformTag).toBe("win32-arm64");
 			expect(embeddedAddon.version).toBe("18.1.1");
 			const expectedSha256 = new Bun.CryptoHasher("sha256").update(addon).digest("hex");
-			expect(embeddedAddon.files).toEqual([
-				{
-					variant: "default",
-					filename: "pi_natives.win32-arm64.node",
-					size: addon.length,
-					sha256: expectedSha256,
-					hash: Bun.hash.xxHash64(addon).toString(16).padStart(16, "0"),
-					zstdPath: path.join(await fs.realpath(outDir), "pi_natives.win32-arm64.node.zst"),
-				},
-			]);
+			expect(embeddedAddon.file).toEqual({
+				filename: "pi_natives.win32-arm64.node",
+				size: addon.length,
+				sha256: expectedSha256,
+				hash: Bun.hash.xxHash64(addon).toString(16).padStart(16, "0"),
+				zstdPath: path.join(await fs.realpath(outDir), "pi_natives.win32-arm64.node.zst"),
+			});
 
 			const expectedTargetFilename = `pi_natives.win32-arm64.${expectedSha256.slice(0, 16)}.node`;
-			expect(embeddedAddonTargetFilename(embeddedAddon.files[0])).toBe(expectedTargetFilename);
+			expect(embeddedAddonTargetFilename(embeddedAddon.file)).toBe(expectedTargetFilename);
 			const targetPath = path.join(cacheDir, expectedTargetFilename);
 
-			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+			expect(extractEmbeddedAddon({ file: embeddedAddon.file, targetDir: cacheDir })).toBe(targetPath);
 			expect(await Bun.file(targetPath).text()).toBe(addon);
 			expect(await fs.readdir(cacheDir)).toEqual([expectedTargetFilename]);
 
@@ -108,7 +101,7 @@ describe("native addon embedding", () => {
 			}
 			Bun.CryptoHasher = CountingCryptoHasher;
 			try {
-				expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([]);
+				expect(extractEmbeddedAddon({ file: embeddedAddon.file, targetDir: cacheDir })).toBeNull();
 				expect(hashCalls).toBe(0);
 			} finally {
 				Bun.CryptoHasher = OriginalCryptoHasher;
@@ -118,7 +111,7 @@ describe("native addon embedding", () => {
 			// A wrong-sized corrupt entry at the digest path is atomically replaced via a new inode.
 			await Bun.write(targetPath, "short");
 			const corruptStat = await fs.lstat(targetPath, { bigint: true });
-			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([targetPath]);
+			expect(extractEmbeddedAddon({ file: embeddedAddon.file, targetDir: cacheDir })).toBe(targetPath);
 			expect(await Bun.file(targetPath).text()).toBe(addon);
 			expect((await fs.lstat(targetPath, { bigint: true })).ino).not.toBe(corruptStat.ino);
 
@@ -128,8 +121,8 @@ describe("native addon embedding", () => {
 			const badZstd = path.join(root, "bad.zst");
 			await Bun.write(badZstd, Bun.zstdCompressSync(Buffer.from("X".repeat(addon.length))));
 			expect(() =>
-				extractEmbeddedAddons({
-					files: [{ ...embeddedAddon.files[0], zstdPath: badZstd }],
+				extractEmbeddedAddon({
+					file: { ...embeddedAddon.file, zstdPath: badZstd },
 					targetDir: corruptCache,
 				}),
 			).toThrow("Embedded addon checksum mismatch");
@@ -138,16 +131,16 @@ describe("native addon embedding", () => {
 			// Invalid sha256 values (including "" and null) and traversal filenames ("." / "..") are rejected.
 			for (const badSha of ["", null, "not-hex", "0".repeat(63)] as unknown[]) {
 				expect(() =>
-					extractEmbeddedAddons({
-						files: [{ ...embeddedAddon.files[0], sha256: badSha as string }],
+					extractEmbeddedAddon({
+						file: { ...embeddedAddon.file, sha256: badSha as string },
 						targetDir: corruptCache,
 					}),
 				).toThrow("Invalid embedded addon sha256");
 			}
 			for (const badName of [".", "..", "sub/addon.node", ""] as const) {
 				expect(() =>
-					extractEmbeddedAddons({
-						files: [{ ...embeddedAddon.files[0], filename: badName, sha256: undefined }],
+					extractEmbeddedAddon({
+						file: { ...embeddedAddon.file, filename: badName, sha256: undefined },
 						targetDir: corruptCache,
 					}),
 				).toThrow("Unsafe embedded addon filename");
@@ -169,13 +162,13 @@ describe("native addon embedding", () => {
 			const buildManifest = async (label: string, bytes: string) => {
 				const nativeDir = path.join(root, `native-${label}`);
 				const outDir = path.join(root, `out-${label}`);
-				await Bun.write(path.join(nativeDir, "pi_natives.linux-x64-modern.node"), bytes);
+				await Bun.write(path.join(nativeDir, "pi_natives.linux-x64.node"), bytes);
 				const files = await embeddedAddonFiles({ platform: "linux", arch: "x64", nativeDir, version: "18.1.1" });
 				for (const filePath in files) {
 					await Bun.write(path.join(outDir, path.basename(filePath)), files[filePath]);
 				}
 				const mod = (await import(path.join(outDir, "embedded-addon.js"))) as { embeddedAddon: EmbeddedAddon };
-				return mod.embeddedAddon.files[0];
+				return mod.embeddedAddon.file;
 			};
 
 			const fileA = await buildManifest("a", addonA);
@@ -191,11 +184,11 @@ describe("native addon embedding", () => {
 				realLinkSync(existingPath, newPath);
 				if (!injectedB && String(newPath) === targetA) {
 					injectedB = true;
-					expect(extractEmbeddedAddons({ files: [fileB], targetDir: cacheDir })).toEqual([targetB]);
+					expect(extractEmbeddedAddon({ file: fileB, targetDir: cacheDir })).toBe(targetB);
 				}
 			});
 			try {
-				expect(extractEmbeddedAddons({ files: [fileA], targetDir: cacheDir })).toEqual([targetA]);
+				expect(extractEmbeddedAddon({ file: fileA, targetDir: cacheDir })).toBe(targetA);
 			} finally {
 				linkSpy.mockRestore();
 			}
@@ -205,9 +198,9 @@ describe("native addon embedding", () => {
 			const statA = await fs.lstat(targetA, { bigint: true });
 			const statB = await fs.lstat(targetB, { bigint: true });
 			// Switching A -> B -> A never re-extracts or rewrites either published inode.
-			expect(extractEmbeddedAddons({ files: [fileA], targetDir: cacheDir })).toEqual([]);
-			expect(extractEmbeddedAddons({ files: [fileB], targetDir: cacheDir })).toEqual([]);
-			expect(extractEmbeddedAddons({ files: [fileA], targetDir: cacheDir })).toEqual([]);
+			expect(extractEmbeddedAddon({ file: fileA, targetDir: cacheDir })).toBeNull();
+			expect(extractEmbeddedAddon({ file: fileB, targetDir: cacheDir })).toBeNull();
+			expect(extractEmbeddedAddon({ file: fileA, targetDir: cacheDir })).toBeNull();
 			expect((await fs.lstat(targetA, { bigint: true })).ino).toBe(statA.ino);
 			expect((await fs.lstat(targetB, { bigint: true })).ino).toBe(statB.ino);
 
@@ -218,17 +211,17 @@ describe("native addon embedding", () => {
 			const workerScript = path.join(root, "extract-worker.ts");
 			await Bun.write(
 				workerScript,
-				`import { extractEmbeddedAddons } from ${JSON.stringify(loaderPath)};\n` +
+				`import { extractEmbeddedAddon } from ${JSON.stringify(loaderPath)};\n` +
 					`const payload = JSON.parse(process.argv[2]);\n` +
-					`const written = extractEmbeddedAddons(payload);\n` +
+					`const written = extractEmbeddedAddon(payload);\n` +
 					`process.stdout.write(JSON.stringify({ written }));\n`,
 			);
 			const runConcurrentWave = async () => {
 				const payloads = [
-					{ files: [fileA], targetDir: mpCache },
-					{ files: [fileB], targetDir: mpCache },
-					{ files: [fileA], targetDir: mpCache },
-					{ files: [fileB], targetDir: mpCache },
+					{ file: fileA, targetDir: mpCache },
+					{ file: fileB, targetDir: mpCache },
+					{ file: fileA, targetDir: mpCache },
+					{ file: fileB, targetDir: mpCache },
 				];
 				const procs = payloads.map(p =>
 					Bun.spawn([process.execPath, workerScript, JSON.stringify(p)], {
@@ -244,7 +237,7 @@ describe("native addon embedding", () => {
 							new Response(proc.stderr).text(),
 						]);
 						expect(code, stderr).toBe(0);
-						return JSON.parse(stdout) as { written: string[] };
+						return JSON.parse(stdout) as { written: string | null };
 					}),
 				);
 			};
@@ -253,8 +246,8 @@ describe("native addon embedding", () => {
 			const mpTargetB = path.join(mpCache, embeddedAddonTargetFilename(fileB));
 			const wave1 = await runConcurrentWave();
 			// Exactly one writer publishes each digest when linkSync create-exclusive succeeds.
-			expect(wave1.filter(r => r.written.includes(mpTargetA)).length).toBeGreaterThanOrEqual(1);
-			expect(wave1.filter(r => r.written.includes(mpTargetB)).length).toBeGreaterThanOrEqual(1);
+			expect(wave1.filter(r => r.written === mpTargetA).length).toBeGreaterThanOrEqual(1);
+			expect(wave1.filter(r => r.written === mpTargetB).length).toBeGreaterThanOrEqual(1);
 			expect((await fs.readdir(mpCache)).sort()).toEqual(
 				[embeddedAddonTargetFilename(fileA), embeddedAddonTargetFilename(fileB)].sort(),
 			);
@@ -265,7 +258,7 @@ describe("native addon embedding", () => {
 
 			// Second concurrent wave is a complete no-op and preserves both inodes.
 			const wave2 = await runConcurrentWave();
-			for (const res of wave2) expect(res.written).toEqual([]);
+			for (const res of wave2) expect(res.written).toBeNull();
 			expect((await fs.lstat(mpTargetA, { bigint: true })).ino).toBe(mpStatA.ino);
 			expect((await fs.lstat(mpTargetB, { bigint: true })).ino).toBe(mpStatB.ino);
 		} finally {
@@ -280,7 +273,7 @@ describe("native addon embedding", () => {
 		const cacheDir = path.join(root, "cache");
 		const addon = "same-digest__piNativesV18_1_1\0";
 		try {
-			await Bun.write(path.join(nativeDir, "pi_natives.linux-x64-modern.node"), addon);
+			await Bun.write(path.join(nativeDir, "pi_natives.linux-x64.node"), addon);
 			await fs.mkdir(cacheDir);
 			const files = await embeddedAddonFiles({ platform: "linux", arch: "x64", nativeDir, version: "18.1.1" });
 			for (const filePath in files) {
@@ -289,7 +282,7 @@ describe("native addon embedding", () => {
 			const { embeddedAddon }: { embeddedAddon: EmbeddedAddon } = await import(
 				path.join(outDir, "embedded-addon.js")
 			);
-			const file = embeddedAddon.files[0];
+			const file = embeddedAddon.file;
 			const targetFilename = embeddedAddonTargetFilename(file);
 			const targetPath = path.join(cacheDir, targetFilename);
 
@@ -307,7 +300,7 @@ describe("native addon embedding", () => {
 				realLinkSync(existingPath, newPath);
 			});
 			try {
-				expect(extractEmbeddedAddons({ files: [file], targetDir: cacheDir })).toEqual([]);
+				expect(extractEmbeddedAddon({ file, targetDir: cacheDir })).toBeNull();
 			} finally {
 				linkSpy.mockRestore();
 			}
@@ -331,7 +324,7 @@ describe("native addon embedding", () => {
 				realLinkSync(existingPath, newPath);
 			});
 			try {
-				expect(extractEmbeddedAddons({ files: [file], targetDir: cacheDir })).toEqual([]);
+				expect(extractEmbeddedAddon({ file, targetDir: cacheDir })).toBeNull();
 			} finally {
 				healLinkSpy.mockRestore();
 			}
@@ -356,7 +349,7 @@ describe("native addon embedding", () => {
 				realRenameSync(_from, to);
 			});
 			try {
-				expect(extractEmbeddedAddons({ files: [file], targetDir: cacheDir })).toEqual([]);
+				expect(extractEmbeddedAddon({ file, targetDir: cacheDir })).toBeNull();
 			} finally {
 				noLinkSpy.mockRestore();
 				lockedRenameSpy.mockRestore();
@@ -369,77 +362,11 @@ describe("native addon embedding", () => {
 		}
 	});
 
-	it.skipIf(process.arch !== "x64")("extracts only the selected addon until the loader tries a fallback", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-first-run-"));
-		const nativeDir = path.join(root, "native");
-		const manifestDir = path.join(import.meta.dir, "../native");
-		const tag = `${process.platform}-${process.arch}`;
-		try {
-			const variantContents = new Map<string, string>();
-			for (const variant of ["modern", "baseline"]) {
-				const content = `fake ${variant} PI_NATIVES_VERSION_STAMP:${packageJson.version}\0`;
-				variantContents.set(variant, content);
-				await Bun.write(path.join(nativeDir, `pi_natives.${tag}-${variant}.node`), content);
-			}
-			const embedded = await embeddedAddonFiles({
-				platform: process.platform,
-				arch: process.arch,
-				nativeDir,
-				version: packageJson.version,
-			});
-			const files: Record<string, string | Uint8Array> = {};
-			for (const file in embedded) files[path.join(manifestDir, path.basename(file))] = embedded[file];
-
-			const entry = path.join(root, "entry.ts");
-			await Bun.write(
-				entry,
-				`import { loadNative } from ${JSON.stringify(path.join(manifestDir, "loader-state.js"))};\ntry { loadNative(); } catch {}\n`,
-			);
-			const binary = path.join(root, process.platform === "win32" ? "probe.exe" : "probe");
-			const build = await Bun.build({
-				entrypoints: [entry],
-				root: path.resolve(import.meta.dir, "../../.."),
-				target: "bun",
-				format: "esm",
-				files,
-				compile: { outfile: binary, autoloadBunfig: false, autoloadDotenv: false },
-			});
-			expect(build.success).toBe(true);
-
-			const expectedName = (variant: "modern" | "baseline") => {
-				const sha256 = new Bun.CryptoHasher("sha256").update(variantContents.get(variant)!).digest("hex");
-				return embeddedAddonTargetFilename({ filename: `pi_natives.${tag}-${variant}.node`, sha256 });
-			};
-
-			for (const variant of ["baseline", "modern"] as const) {
-				const cache = path.join(root, variant);
-				const child = Bun.spawn([binary], {
-					env: { ...process.env, PI_NATIVES_DIR: cache, PI_NATIVE_VARIANT: variant },
-					stdout: "ignore",
-					stderr: "ignore",
-				});
-				expect(await child.exited).toBe(0);
-				const extracted = (await fs.readdir(path.join(cache, packageJson.version), { recursive: true }))
-					.filter(file => file.endsWith(".node"))
-					.sort();
-				expect(extracted).toEqual(
-					(variant === "modern"
-						? [expectedName("modern"), expectedName("baseline")]
-						: [expectedName("baseline")]
-					).sort(),
-				);
-			}
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
-
 	it("allows an old un-digested build and a new digest-keyed build of the same version to start concurrently", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-coexist-"));
 		const manifestDir = path.join(import.meta.dir, "../native");
 		const tag = `${process.platform}-${process.arch}`;
-		const variant = process.arch === "x64" ? "baseline" : "default";
-		const baseFilename = process.arch === "x64" ? `pi_natives.${tag}-baseline.node` : `pi_natives.${tag}.node`;
+		const baseFilename = `pi_natives.${tag}.node`;
 		const oldBytes = `old-build-AAAA PI_NATIVES_VERSION_STAMP:${packageJson.version}\0`;
 		const newBytes = `new-build-BBBB PI_NATIVES_VERSION_STAMP:${packageJson.version}\0`;
 		expect(oldBytes.length).toBe(newBytes.length);
@@ -498,7 +425,6 @@ describe("native addon embedding", () => {
 				const env = {
 					...process.env,
 					PI_NATIVES_DIR: cache,
-					...(variant === "baseline" ? { PI_NATIVE_VARIANT: "baseline" } : {}),
 				};
 				const oldProc = Bun.spawn([oldBin], { env, stdout: "pipe", stderr: "pipe" });
 				const newProc = Bun.spawn([newBin], { env, stdout: "pipe", stderr: "pipe" });
@@ -548,7 +474,6 @@ describe("native addon embedding", () => {
 						env: {
 							...process.env,
 							PI_NATIVES_DIR: cache,
-							...(variant === "baseline" ? { PI_NATIVE_VARIANT: "baseline" } : {}),
 						},
 						stdout: "pipe",
 						stderr: "pipe",
@@ -571,16 +496,15 @@ describe("embedded addon extraction", () => {
 	let testDir: string;
 
 	async function embeddedFile(
-		variant: EmbeddedAddonFile["variant"],
 		filename: string,
 		hash: string,
 		content: string,
 	): Promise<EmbeddedAddonFile & { hash: string }> {
 		const zstdPath = path.join(testDir, `${hash}-${filename}.zst`);
 		await Bun.write(zstdPath, Bun.zstdCompressSync(Buffer.from(content)));
-		return { variant, filename, size: Buffer.byteLength(content), hash, zstdPath };
+		return { filename, size: Buffer.byteLength(content), hash, zstdPath };
 	}
-	const extract = (...files: EmbeddedAddonFile[]) => extractEmbeddedAddons({ files, targetDir: testDir });
+	const extract = (file: EmbeddedAddonFile) => extractEmbeddedAddon({ file, targetDir: testDir });
 	const readExtracted = (file: EmbeddedAddonFile) => Bun.file(embeddedAddonPath(testDir, file)).text();
 
 	beforeEach(() => {
@@ -590,66 +514,62 @@ describe("embedded addon extraction", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("extracts every bundled variant to its build's path and skips builds already extracted", async () => {
-		const files = [
-			await embeddedFile("modern", "pi_natives.linux-x64-modern.node", "aa01", "modern native addon"),
-			await embeddedFile("baseline", "pi_natives.linux-x64-baseline.node", "bb02", "baseline native addon"),
-		];
-		expect(extract(...files).sort()).toEqual(files.map(file => embeddedAddonPath(testDir, file)).sort());
-		expect(await readExtracted(files[0])).toBe("modern native addon");
-		expect(await readExtracted(files[1])).toBe("baseline native addon");
-		expect(extract(...files)).toEqual([]);
+	it("extracts the bundled addon to its build's path and skips a build already extracted", async () => {
+		const file = await embeddedFile("pi_natives.linux-x64.node", "bb02", "native addon");
+		expect(extract(file)).toBe(embeddedAddonPath(testDir, file));
+		expect(await readExtracted(file)).toBe("native addon");
+		expect(extract(file)).toBeNull();
 	});
 
 	it("keeps same-size builds of one version apart, so neither ever loads the other's addon", async () => {
 		// What a rebuild routinely produces, and what a shared cache path could not tell apart.
-		const filename = "pi_natives.win32-x64-baseline.node";
-		const buildA = await embeddedFile("baseline", filename, "aaaa", "addon from build A");
-		const buildB = await embeddedFile("baseline", filename, "bbbb", "addon from build B");
+		const filename = "pi_natives.win32-x64.node";
+		const buildA = await embeddedFile(filename, "aaaa", "addon from build A");
+		const buildB = await embeddedFile(filename, "bbbb", "addon from build B");
 		extract(buildA);
 		extract(buildB);
-		expect(extract(buildA)).toEqual([]);
+		expect(extract(buildA)).toBeNull();
 		expect(await readExtracted(buildA)).toBe("addon from build A");
 		expect(await readExtracted(buildB)).toBe("addon from build B");
 	});
 
 	it("replaces an interrupted extraction instead of trusting it", async () => {
-		const file = await embeddedFile("default", "pi_natives.linux-arm64.node", "c0de", "complete addon");
+		const file = await embeddedFile("pi_natives.linux-arm64.node", "c0de", "complete addon");
 		const targetPath = embeddedAddonPath(testDir, file);
 		// A truncated copy at the build's own path, plus a temp file left by a process that died before its rename.
 		await Bun.write(targetPath, "complete");
 		await Bun.write(`${targetPath}.tmp.1.1`, "complete addon");
-		expect(extract(file)).toEqual([targetPath]);
+		expect(extract(file)).toBe(targetPath);
 		expect(await Bun.file(targetPath).text()).toBe("complete addon");
 	});
 
 	it("accepts the same build published by another process first", async () => {
 		// On Windows the rename fails when a concurrent process already published and loaded the same build.
-		const file = await embeddedFile("default", "pi_natives.win32-x64.node", "d00d", "shared addon");
+		const file = await embeddedFile("pi_natives.win32-x64.node", "d00d", "shared addon");
 		const targetPath = embeddedAddonPath(testDir, file);
 		vi.spyOn(fsSync, "renameSync").mockImplementation(() => {
 			fsSync.writeFileSync(targetPath, "shared addon");
 			throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
 		});
-		expect(extract(file)).toEqual([]);
+		expect(extract(file)).toBeNull();
 		expect(await Bun.file(targetPath).text()).toBe("shared addon");
 	});
 
 	it("uses an addon already extracted into a version directory it cannot touch, and fails only when extraction is needed", async () => {
 		// Read-only natives dir (container image, immutable system) pre-provisioned with this build's addon.
-		const present = await embeddedFile("modern", "pi_natives.linux-x64-modern.node", "f00d", "provisioned addon");
-		const missing = await embeddedFile("baseline", "pi_natives.linux-x64-baseline.node", "beef", "baseline addon");
+		const present = await embeddedFile("pi_natives.linux-x64.node", "f00d", "provisioned addon");
+		const missing = await embeddedFile("pi_natives.linux-x64.node", "beef", "another build's addon");
 		extract(present);
 		vi.spyOn(fsSync, "utimesSync").mockImplementation(() => {
 			throw Object.assign(new Error(`EROFS: read-only file system, utime '${testDir}'`), { code: "EROFS" });
 		});
-		expect(extract(present)).toEqual([]);
+		expect(extract(present)).toBeNull();
 		expect(() => extract(missing)).toThrow("EROFS");
 		expect(await fs.exists(embeddedAddonPath(testDir, missing))).toBe(false);
 	});
 
 	it("rejects a zstd frame whose size disagrees with the manifest", async () => {
-		const file = { ...(await embeddedFile("default", "pi_natives.linux-arm64.node", "e1", "addon")), size: 6 };
+		const file = { ...(await embeddedFile("pi_natives.linux-arm64.node", "e1", "addon")), size: 6 };
 		expect(() => extract(file)).toThrow(
 			"Embedded addon size mismatch for pi_natives.linux-arm64.node: expected 6, got 5",
 		);
@@ -657,15 +577,16 @@ describe("embedded addon extraction", () => {
 	});
 
 	it("prunes idle builds' extractions and leaves everything else in the version directory", async () => {
-		const current = await embeddedFile("baseline", "pi_natives.win32-x64-baseline.node", "aaaa", "current");
-		const older = await embeddedFile("baseline", "pi_natives.win32-x64-baseline.node", "bbbb", "older");
-		extract(current, older);
+		const current = await embeddedFile("pi_natives.win32-x64.node", "aaaa", "current");
+		const older = await embeddedFile("pi_natives.win32-x64.node", "bbbb", "older");
+		extract(current);
+		extract(older);
 		const longAgo = new Date(Date.now() - 60 * 60_000);
 		fsSync.utimesSync(path.dirname(embeddedAddonPath(testDir, older)), longAgo, longAgo);
 		// Unhashed files belong to node_modules staging, not to extraction.
-		const staged = path.join(testDir, "pi_natives.win32-x64-baseline.node");
+		const staged = path.join(testDir, "pi_natives.win32-x64.node");
 		await Bun.write(staged, "staged");
-		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHashes: ["aaaa"] })).toEqual([
+		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHash: "aaaa" })).toEqual([
 			path.dirname(embeddedAddonPath(testDir, older)),
 		]);
 		expect(await fs.exists(embeddedAddonPath(testDir, current))).toBe(true);
@@ -675,17 +596,17 @@ describe("embedded addon extraction", () => {
 	it("keeps another build's addon while that build is starting, even when it was extracted long ago", async () => {
 		// Issue #20438: two builds of one version share the version directory;
 		// one build's prune deleted the addon the other was about to dlopen.
-		const x = await embeddedFile("default", "pi_natives.darwin-arm64.node", "c506", "build x");
-		const y = await embeddedFile("default", "pi_natives.darwin-arm64.node", "22bc", "build y");
+		const x = await embeddedFile("pi_natives.darwin-arm64.node", "c506", "build x");
+		const y = await embeddedFile("pi_natives.darwin-arm64.node", "22bc", "build y");
 		extract(y);
 		const longAgo = new Date(Date.now() - 60 * 60_000);
 		fsSync.utimesSync(path.dirname(embeddedAddonPath(testDir, y)), longAgo, longAgo);
 
 		// Build y starts again: its addon is already there, nothing is written.
-		expect(extract(y)).toEqual([]);
+		expect(extract(y)).toBeNull();
 		// Build x loads concurrently and prunes other builds of this version.
 		extract(x);
-		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHashes: [x.hash] })).toEqual([]);
+		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHash: x.hash })).toEqual([]);
 		expect(await fs.exists(embeddedAddonPath(testDir, y))).toBe(true);
 	});
 });
