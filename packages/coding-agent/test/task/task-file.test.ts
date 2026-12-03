@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool, type AgentToolCall, type SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolCall, type SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -399,14 +399,11 @@ describe("taskFile dispatch", () => {
 		const taskFile = path.join(directory, "streamed.md");
 		await Bun.write(taskFile, "Stale contents during streaming.");
 		const tool = await createTool(true);
-		const sink: SpeculativeOperationSink = {
-			maxInFlight: 2,
-			admit: async () => undefined,
+		const authorizer: SpeculativeLaunchAuthorizer = {
 			authorizeLaunch: async () => ({ allowed: true }),
-			close: () => {},
 		};
 		const toolCall: AgentToolCall = { type: "toolCall", id: "streamed-file", name: "task", arguments: {} };
-		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });
+		const session = await tool.speculation.stream?.open({ coordinator: authorizer, parentToolCallId: toolCall.id });
 		if (!session) throw new Error("Expected speculative task session");
 		const args = { context: "Streamed context.", tasks: [{ name: "Streamed", taskFile }] };
 		session.update(toolCall, JSON.stringify(args));

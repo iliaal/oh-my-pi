@@ -4,7 +4,11 @@ import type * as CustomShare from "../../export/custom-share";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CompactionCancelledError, type CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	CompactionCancelledError,
+	type CompactionOutcome,
+	ManualCompactionNoOpError,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	getEnvApiKey,
 	getProviderDetails,
@@ -36,7 +40,7 @@ import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import type * as MoveDirectory from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
+import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove } from "../../session/session-move-notice";
@@ -75,7 +79,7 @@ import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
-import { shortenEmbeddedPaths } from "../../utils/render-utils";
+import { sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -195,6 +199,8 @@ function hasForkApiKeyOverride(argv: string[]): boolean {
 export class CommandController {
 	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
 	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
+	/** Bumped when a report opens or the transcript resets; a report built across an await opens only if it is unchanged. */
+	#reportEpoch = 0;
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
@@ -225,6 +231,7 @@ export class CommandController {
 	 * describe what is gone.
 	 */
 	clearCommandReport(): void {
+		this.#reportEpoch++;
 		this.#clearReport();
 		this.#closeReportSheet();
 	}
@@ -267,6 +274,7 @@ export class CommandController {
 			},
 		});
 		this.#report = { dispose, sheet };
+		this.#reportEpoch++;
 	}
 
 	/**
@@ -317,6 +325,7 @@ export class CommandController {
 		placement.set("inline");
 		this.ctx.shell.dock.slot("report").set(() => node);
 		this.#report = { dispose };
+		this.#reportEpoch++;
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
@@ -811,6 +820,11 @@ export class CommandController {
 				info += `\n${currentTheme().fg(color, glyph)} ${bold(a.name)} ${currentTheme().fg("dim", `[${label}]`)}\n`;
 				if (a.model) {
 					info += `${currentTheme().fg("dim", "Model:")} ${a.model.provider}/${a.model.id}\n`;
+				} else if (a.unavailableModel !== undefined) {
+					const selector = sanitizeDisplayWarning(a.unavailableModel);
+					info += `${currentTheme().fg("warning", `Configured model "${selector}" is unavailable.`)}\n`;
+				} else if (a.status === "no_model") {
+					info += `${currentTheme().fg("dim", "No model is assigned to the 'advisor' role.")}\n`;
 				}
 				if (a.model && usageReports) {
 					const identity = resolveActiveAdvisorAccount(a.model.provider, a.sessionId);
@@ -1035,14 +1049,18 @@ export class CommandController {
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
-	handleContextCommand(): void {
+	async handleContextCommand(): Promise<void> {
 		const session = this.ctx.session;
 		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
-		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
+		// The estimate can wait on the first font scan. A report opened or a transcript reset
+		// meanwhile wins; turns landing meanwhile only age the savings lines.
+		const epoch = this.#reportEpoch;
+		const snapcompact = await estimateSessionSnapcompactSavings(session);
+		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
 			return;
@@ -2327,7 +2345,10 @@ export class CommandController {
 				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
-			if (error instanceof CompactionCancelledError) {
+			if (error instanceof ManualCompactionNoOpError) {
+				// Nothing changed and the transcript is already compact: callers proceed as after a summary.
+				if (inView()) this.ctx.showWarning(error.message);
+			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
 				if (inView()) this.ctx.showError("Compaction cancelled");
 			} else {

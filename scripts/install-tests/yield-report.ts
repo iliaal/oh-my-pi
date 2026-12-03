@@ -25,6 +25,9 @@ const server = Bun.serve({
 	hostname: "127.0.0.1",
 	port: 0,
 	async fetch(request) {
+		if (request.method !== "POST" || !new URL(request.url).pathname.endsWith("/chat/completions")) {
+			return new Response(null, { status: 404 });
+		}
 		const body = (await request.json()) as {
 			model: string;
 			tools?: { function: { name: string } }[];
