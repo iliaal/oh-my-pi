@@ -44,7 +44,10 @@ export default {
 	highlightLang: "python",
 
 	checkAvailability(session: ToolSession, opts?: BackendProbeOptions): Promise<BackendAvailability> {
-		return checkPythonKernelAvailability(session.cwd, readInterpreterSetting(session), opts);
+		return checkPythonKernelAvailability(session.cwd, readInterpreterSetting(session), {
+			...opts,
+			settings: session.settings,
+		});
 	},
 
 	async execute(code: string, opts: ExecutorBackendExecOptions): Promise<ExecutorBackendResult> {
@@ -59,6 +62,7 @@ export default {
 			kernelMode,
 			kernelIdleShutdownMs: cfgPythonKernelIdleShutdownSeconds.get(opts.session) * 1000,
 			interpreter: identity.interpreter,
+			settings: opts.session.settings,
 			sessionFile: opts.sessionFile,
 			artifactsDir: opts.session.getArtifactsDir?.() ?? undefined,
 			localRoots: resolveEvalUrlRoots(opts.session),

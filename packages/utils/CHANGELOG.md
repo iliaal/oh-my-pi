@@ -6,6 +6,12 @@
 
 - Added `scheduleLong`, a cancellable callback timer for delays past the native timer limit, with an `unref` option ([#17729](https://github.com/can1357/oh-my-pi/pull/17729) by [@iliaal](https://github.com/iliaal))
 
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Replaced the stderr guard (`suppressTerminalStderr`, `restoreTerminalStderr`, `setStderrRedirectTarget`, `isTerminalStderrSuppressed`) with the terminal output guard (`guardTerminalOutput`, `releaseTerminalOutput`, `setTerminalOutputRedirectTarget`, `isTerminalOutputGuarded`, `terminalOutputFd`), which can also keep stdout off the terminal
+
 ## [19.4.2] - 2026-12-03
 
 ### Added

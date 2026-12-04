@@ -15,6 +15,7 @@
  */
 import {
 	type Accessor,
+	batch,
 	computed,
 	effect,
 	isUiNode,
@@ -53,8 +54,8 @@ import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState }
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
-import { settledRevision } from "../shell/transcript";
-import { presentShellScript, presentShellTrace } from "../tools/shell-viz";
+import { holdSettle, settledRevision } from "../shell/transcript";
+import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
@@ -196,16 +197,19 @@ export class ToolCall {
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
+	readonly #shellFrame: Accessor<ShellFrame>;
 	readonly #shellPresentation: Accessor<ShellVizPresentation | undefined>;
 	readonly #inspectShell: ToolCallOptions["inspectShell"];
 	#shellInspector: { close(): void } | undefined;
 	/** Counts the user's changes to the card's shell view made by hand: a view action on the card, its inspector closing. */
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
-	#shellTrace: ShellTrace | undefined;
+	readonly #shellTrace = signal<ShellTrace | undefined>(undefined);
 	#pendingShellTrace: unknown;
 	/** The last directory a result said the run ran in, held as the trace is. */
 	#shellRanIn: ShellRanIn | undefined;
+
+	readonly #shellPending = (): boolean => this.#shellFrame() === null;
 
 	/** What presenters see. */
 	readonly state: Accessor<ToolViewState>;
@@ -235,9 +239,28 @@ export class ToolCall {
 		this.#inspectShell = options.inspectShell;
 		this.#shell =
 			options.name === "bash" && (options.shellVisualization ?? true)
-				? new ShellVizState(() => this.#shellTrace)
+				? new ShellVizState(this.#shellTrace.peek)
 				: undefined;
-		this.#shellPresentation = computed(() => this.#presentShell());
+		this.#shellFrame = computed(() => this.#presentShell());
+		const nativeFrame = computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(
+			previous => {
+				const frame = this.#shellFrame();
+				const trace = this.#shellTrace();
+				// While a replay seek or view toggle renders, keep the same run's last frame.
+				if (frame === null && previous && previous.trace === trace) return previous;
+				return { trace, frame: frame ?? undefined };
+			},
+		);
+		const shellOutput = computed(() => {
+			const result = this.#result();
+			return result && resultTextOnly(result);
+		});
+		this.#shellPresentation = computed(() => {
+			const { frame } = nativeFrame();
+			if (!frame || frame.preferences.cursor !== undefined) return frame;
+			const output = shellOutput();
+			return output === undefined ? frame : { ...frame, output };
+		});
 		const renderContext = computed(() => this.#buildRenderContext());
 		this.state = computed(() => {
 			const startedAt = this.#startedAt();
@@ -299,17 +322,19 @@ export class ToolCall {
 	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
 	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const shown = providerDisplayData(result, this.#obfuscator?.(), partial);
-		if (this.#shell) {
-			this.#shellRanIn = resultRanIn(shown, this.#shellRanIn);
-			// A stopped run's last result may omit its trace. Hold the last supplied one through reveal.
-			if (isRecord(shown.details) && shown.details.trace !== undefined) {
-				this.#pendingShellTrace = shown.details.trace;
-				if (this.#activityVisible.peek()) this.#adoptPendingTrace();
+		batch(() => {
+			if (this.#shell) {
+				this.#shellRanIn = resultRanIn(shown, this.#shellRanIn);
+				// A stopped run's last result may omit its trace. Hold the last supplied one through reveal.
+				if (isRecord(shown.details) && shown.details.trace !== undefined) {
+					this.#pendingShellTrace = shown.details.trace;
+					if (this.#activityVisible.peek()) this.#adoptPendingTrace();
+				}
 			}
-		}
-		this.#result.set(shown);
-		this.#partial.set(partial);
-		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
+			this.#result.set(shown);
+			this.#partial.set(partial);
+			if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
+		});
 	}
 
 	/** The transcript's expand state (ctrl+o); resets any native fold. */
@@ -333,17 +358,20 @@ export class ToolCall {
 
 	/** The user's "show tool activity" setting. */
 	setActivityVisible(visible: boolean): void {
-		if (visible) this.#adoptPendingTrace();
-		this.#activityVisible.set(visible);
+		batch(() => {
+			if (visible) this.#adoptPendingTrace();
+			this.#activityVisible.set(visible);
+		});
 	}
 
 	#adoptPendingTrace(): void {
 		const raw = this.#pendingShellTrace;
 		if (raw === undefined) return;
 		this.#pendingShellTrace = undefined;
-		const old = this.#shellTrace;
-		this.#shellTrace = isShellTrace(raw) ? raw : undefined;
-		if (this.#shellTrace && this.#shellTrace !== old) this.#shell?.adopt(old, this.#shellTrace);
+		const old = this.#shellTrace.peek();
+		const trace = isShellTrace(raw) ? raw : undefined;
+		this.#shellTrace.set(trace);
+		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 	}
 
 	/** The user's "show images" setting. */
@@ -366,20 +394,19 @@ export class ToolCall {
 	 * preferences: what of a traced run ran (loop iterations, bound values),
 	 * before its first trace the command itself.
 	 */
-	#presentShell(): ShellVizPresentation | undefined {
+	#presentShell(): ShellFrame {
 		const shell = this.#shell;
 		if (!shell || !this.#activityVisible()) return undefined;
-		const result = this.#result();
 		const args = this.#displayArgs();
 		const raw = this.#args();
 		// A provider token isn't shell syntax, and the chip isn't a command to parse or replay.
 		if (isRecord(raw) && isRecord(args) && raw.command !== args.command) return undefined;
-		const trace = result ? this.#shellTrace : undefined;
-		const options = { preferences: shell.preferences(), ...(result ? { output: resultTextOnly(result) } : {}) };
-		if (trace) return presentShellTrace(trace, options);
+		const trace = this.#shellTrace();
+		const preferences = shell.preferences();
+		if (trace) return presentShellTrace(trace, preferences, this.#partial());
 		const command = isRecord(args) ? args.command : undefined;
 		return typeof command === "string" && command !== ""
-			? presentShellScript(command, { ...options, streaming: !this.#argsComplete() })
+			? presentShellScript(command, preferences, !this.#argsComplete())
 			: undefined;
 	}
 
@@ -408,6 +435,7 @@ export class ToolCall {
 		if (!shell || !this.#inspectShell || this.#shellInspector) return;
 		this.#shellInspector = this.#inspectShell({
 			presentation: this.#shellPresentation,
+			preferences: shell.preferences,
 			replayEpoch: shell.replayEpoch,
 			liveOrigin: () => this.#startedAt() !== undefined,
 			action: action => this.shellVizAction(action),
@@ -450,7 +478,7 @@ export class ToolCall {
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
 				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
-				if (result && this.#shellTrace) context.shellRanIn = this.#shellRanIn ?? {};
+				if (result && this.#shellTrace()) context.shellRanIn = this.#shellRanIn ?? {};
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;
@@ -535,6 +563,7 @@ export class ToolCall {
 			fold: this.#fold,
 			sealed: this.#sealed,
 			shellTouched: this.#shellTouched,
+			shellPending: this.#shell ? this.#shellPending : undefined,
 			activityVisible: this.#activityVisible,
 			showImages: this.#showImages,
 			presentation: () => {
@@ -560,6 +589,7 @@ interface ToolCallFacts {
 	readonly fold: Accessor<boolean | undefined>;
 	readonly sealed: Accessor<boolean>;
 	readonly shellTouched: Accessor<number>;
+	readonly shellPending: Accessor<boolean> | undefined;
 	readonly activityVisible: Accessor<boolean>;
 	readonly showImages: Accessor<boolean>;
 	readonly presentation: Accessor<ToolPresentation>;
@@ -930,11 +960,16 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	});
 	// The block going away takes its inspector with it and ends a playing replay.
 	onCleanup(() => call.closeShellInspector());
-	// Tern dropped a settled card's description: a shell view changed by hand describes it again.
-	const revise = settledRevision();
-	effect(() => {
-		if (facts.shellTouched() > 0) untrack(revise);
-	});
+	const shellPending = facts.shellPending;
+	if (shellPending) {
+		// Paint the plain command immediately, but settle with the semantic frame.
+		holdSettle(shellPending);
+		// Tern dropped a settled card's description: a shell view changed by hand describes it again.
+		const revise = settledRevision();
+		effect(() => {
+			if (facts.shellTouched() > 0 && !shellPending()) untrack(revise);
+		});
+	}
 	const prop =
 		<K extends keyof ToolNodeProps>(name: K): Accessor<ToolNodeProps[K]> =>
 		() =>

@@ -70,7 +70,8 @@ interface KernelSessionRegistryDescriptor<
 > {
 	languageLabel: string;
 	cancelledErrorClass: CancelledErrorClass;
-	buildSessionKey: (sessionId: string, cwd: string, interpreter: string | undefined) => string;
+	/** Identity of a retained kernel: two calls share a kernel only when their keys match. */
+	buildSessionKey: (sessionId: string, cwd: string, options: TOptions) => string;
 	createSession: (session: KernelSession<TKernel>) => TSession;
 	startKernel: (cwd: string, options: TOptions) => Promise<TKernel>;
 	executeWithKernel: (kernel: TKernel, code: string, options: TOptions) => Promise<R>;
@@ -464,7 +465,7 @@ export function createKernelSessionRegistry<
 
 	async function holdSession(cwd: string, options: TOptions): Promise<() => void> {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		const release = markBusy(sessionKey);
 		const reaping = reapingSessions.get(sessionKey);
 		if (!reaping) return release;
@@ -479,7 +480,7 @@ export function createKernelSessionRegistry<
 
 	function tryHoldSession(cwd: string, options: TOptions): (() => void) | undefined {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		if (reapingSessions.has(sessionKey)) return undefined;
 		return markBusy(sessionKey);
 	}
@@ -599,7 +600,7 @@ export function createKernelSessionRegistry<
 
 	function getPresentSession(cwd: string, options: TOptions): TSession | undefined {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		return sessions.get(descriptor.buildSessionKey(sessionId, cwd, options.interpreter));
+		return sessions.get(descriptor.buildSessionKey(sessionId, cwd, options));
 	}
 
 	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
@@ -612,7 +613,7 @@ export function createKernelSessionRegistry<
 
 	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		if (options.bridge && !options.bridgeSessionId) {
 			options.bridgeSessionId = sessionId;
 		}
